@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Rusty Shot
+GenericName=Screenshot Tool
+Comment=Lightweight Windows 10-styled screenshot tool inspired by Snip & Sketch
+Exec=rusty-shot
+Icon=rusty-shot
+Terminal=false
+Categories=Utility;Graphics;Photography;
+Keywords=screenshot;snip;capture;screen;clipboard;
+StartupNotify=false
+StartupWMClass=rusty-shot

@@ -1,0 +1,56 @@
+[package]
+name = "rusty-shot"
+version = "0.1.0"
+edition = "2021"
+authors = ["Ahmed <https://github.com/Ahmad-Ali-AK>"]
+description = "A lightweight, Windows 10-styled screenshot tool inspired by Snip & Sketch."
+license = "Apache-2.0"
+repository = "https://github.com/Ahmad-Ali-AK/Rusty-Shot"
+readme = "README.md"
+keywords = ["screenshot", "snip", "clipboard", "tray", "gui"]
+categories = ["gui", "multimedia::images"]
+
+[dependencies]
+eframe = "0.38"
+xcap = "0.11"
+global-hotkey = "0.11"
+tray-icon = "0.29"
+arboard = "3.5"
+rfd = "0.16"
+image = { version = "0.25", default-features = false, features = ["png"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+dirs = "6.0"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[package.metadata.deb]
+name = "rusty-shot"
+maintainer = "Ahmed <https://github.com/Ahmad-Ali-AK/Rusty-Shot>"
+copyright = "2026, Ahmed (Ahmad-Ali-AK)"
+license-file = ["LICENSE", "4"]
+section = "utils"
+priority = "optional"
+depends = "$auto, libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1, libxcb1, libxrandr2, libx11-6, libdbus-1-3"
+extended-description = """\
+Rusty Shot is a lightweight, Windows 10-styled screenshot tool inspired by \
+Windows Snip & Sketch. It features a global Ctrl+Shift+V shortcut, system \
+tray integration with minimize-to-tray, Region Snip and Full Screen capture \
+modes, automatic clipboard copying, PNG saving, auto-start on login, and a \
+non-blocking GitHub Releases update checker."""
+assets = [
+    ["target/release/rusty-shot", "usr/bin/rusty-shot", "755"],
+    ["packaging/rusty-shot.desktop", "usr/share/applications/rusty-shot.desktop", "644"],
+    ["assets/icon.png", "usr/share/icons/hicolor/256x256/apps/rusty-shot.png", "644"],
+    ["README.md", "usr/share/doc/rusty-shot/README.md", "644"],
+]

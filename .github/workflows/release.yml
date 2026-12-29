@@ -93,7 +93,7 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Install cargo-deb
         run: cargo install cargo-deb --locked
@@ -147,3 +147,6 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           files: |
+            artifacts/rusty-shot-windows/Rusty-Shot-windows-x86_64.exe
+            artifacts/rusty-shot-linux/rusty-shot_amd64.deb
+            artifacts/rusty-shot-linux/Rusty-Shot-x86_64.AppImage

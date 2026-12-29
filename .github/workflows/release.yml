@@ -14,7 +14,10 @@ jobs:
     name: Windows (.exe)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -49,7 +52,10 @@ jobs:
     name: Linux (.deb & .AppImage)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
 
       - name: Install Linux build dependencies
         run: |
@@ -107,7 +113,6 @@ jobs:
           cp packaging/rusty-shot.desktop AppDir/usr/share/applications/rusty-shot.desktop
           cp assets/icon.png AppDir/rusty-shot.png
           cp assets/icon.png AppDir/usr/share/icons/hicolor/256x256/apps/rusty-shot.png
-
           cat > AppDir/AppRun <<'EOF'
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
@@ -115,7 +120,6 @@ jobs:
           exec "${HERE}/usr/bin/rusty-shot" "$@"
           EOF
           chmod +x AppDir/AppRun
-
           curl -fsSL -o appimagetool \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
@@ -140,10 +144,6 @@ jobs:
           path: artifacts
 
       - name: Publish release assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
-            artifacts/rusty-shot-windows/Rusty-Shot-windows-x86_64.exe
-            artifacts/rusty-shot-linux/rusty-shot_amd64.deb
-            artifacts/rusty-shot-linux/Rusty-Shot-x86_64.AppImage
-          generate_release_notes: true

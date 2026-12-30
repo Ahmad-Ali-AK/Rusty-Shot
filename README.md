@@ -1,14 +1,14 @@
-# Rusty Shot `v2.1.9`
+# Rusty Shot `v2.3.7`
 
 A lightweight, Windows 10–styled screenshot tool written in Rust, inspired by **Windows Snip & Sketch**.
 
 ## Features
 
-- **Two Configurable Global Shortcut Slots**:
-  - **Slot 1 (default)**: `PrtScr` (`PrintScreen`)
-  - **Slot 2 (default)**: `Win + Shift + S` (`Super+Shift+S`)
-  - Exact per-slot status (`Active`, `Conflict`, `Unavailable`, `Disabled`, `Invalid`) with real OS error messages.
-  - Manual overwrite controls per slot: **Record Key** button, manual text input, quick presets (`PrtScr`, `Win + Shift + S`), **Reset Default**, **Clear / Disable**, and **Force Re-register**.
+- **Only Two Supported Global Shortcuts**:
+  - **Slot 1**: `PrtScr` (`PrintScreen`)
+  - **Slot 2**: `Win + Shift + S` (`Super+Shift+S`)
+  - All other shortcuts have been removed and are stripped automatically during config migration.
+  - Exact per-slot status (`Active`, `Conflict`, `Unavailable`, `Disabled`) with real OS error messages, **Enable / Disable** toggle, and **Force Re-register**.
 - **Single-Instance CLI Trigger (Wayland Friendly)**:
   - `rusty-shot --capture` — triggers the running tray instance using your default capture mode.
   - `rusty-shot --capture-mode region|fullscreen|window` — triggers a specific mode.
@@ -25,7 +25,7 @@ A lightweight, Windows 10–styled screenshot tool written in Rust, inspired by 
   - Tray menu: **New Capture**, **Show Rusty Shot**, **Capture History**, **Start on Login** toggle (`~/.config/autostart/rusty-shot.desktop`), and **Exit**.
   - Event-driven idle behavior: zero continuous repaints while hidden in the tray, and full-resolution buffers are released on hide.
 - **Dark Windows 10 UI & Dialogs**:
-  - **About**: Dynamic version (`v2.1.9`), `"Free Palestine"`, `"Made with Love"` + Pakistan flag (emoji or vector fallback), `"احمد / Ahmed"` (with RTL/Arabic fallback font loading), and clickable link to `https://github.com/Ahmad-Ali-AK/Rusty-Shot`.
+  - **About**: Dynamic version (`v2.3.7`), `"Free Palestine"`, `"Made with Love"` + Pakistan flag (emoji or vector fallback), `"احمد / Ahmed"` (with RTL/Arabic fallback font loading), and clickable link to `https://github.com/Ahmad-Ali-AK/Rusty-Shot`.
   - **Settings & Help**: Shortcut slot overrides, default capture mode, cache retention, autostart toggle, Wayland instructions, and a non-blocking GitHub Releases update checker.
 
 ## Building from Source (Linux `.deb` & `.AppImage`)
@@ -46,13 +46,13 @@ sudo apt-get install -y build-essential pkg-config \
 ```bash
 cargo install cargo-deb --locked
 cargo build --release --locked
-cargo deb --no-build --output target/debian/rusty-shot_2.1.9_amd64.deb
+cargo deb --no-build --output target/debian/rusty-shot_2.3.7_amd64.deb
 ```
 
 Install on Linux Mint / Ubuntu / Debian:
 
 ```bash
-sudo apt install ./target/debian/rusty-shot_2.1.9_amd64.deb
+sudo apt install ./target/debian/rusty-shot_2.3.7_amd64.deb
 ```
 
 ### Build Portable `.AppImage`
@@ -62,14 +62,14 @@ chmod +x scripts/build-appimage.sh
 ./scripts/build-appimage.sh
 ```
 
-Produces `dist/Rusty-Shot-2.1.9-x86_64.AppImage`.
+Produces `dist/Rusty-Shot-2.3.7-x86_64.AppImage`.
 
 ## Automated Releases
 
-Push a tag matching `v*` (e.g., `git tag v2.1.9 && git push origin v2.1.9`) or trigger `.github/workflows/release.yml` manually to build and publish:
+Push a tag matching `v*` (e.g., `git tag v2.3.7 && git push origin v2.3.7`) or trigger `.github/workflows/release.yml` manually to build and publish:
 
-- `rusty-shot_2.1.9_amd64.deb`
-- `Rusty-Shot-2.1.9-x86_64.AppImage`
+- `rusty-shot_2.3.7_amd64.deb`
+- `Rusty-Shot-2.3.7-x86_64.AppImage`
 - `SHA256SUMS.txt`
 
 ---

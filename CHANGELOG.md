@@ -2,6 +2,15 @@
 
 All notable changes to **Rusty Shot** are documented in this file.
 
+## [2.3.7] - 2026-12-30
+
+### Changed
+- Bumped package version to `2.3.7` across `Cargo.toml`, `Cargo.lock`, `README.md`, and `.github/workflows/release.yml`.
+- Restricted global shortcuts strictly to **PrtScr** and **Win + Shift + S** (`Super+Shift+S`).
+
+### Removed
+- Removed all other shortcuts, arbitrary key-string parsing, the `Record Key` widget, and alternate shortcut bindings. Any other shortcut in existing config files is automatically stripped during migration.
+
 ## [2.1.9] - 2026-12-30
 
 ### Changed

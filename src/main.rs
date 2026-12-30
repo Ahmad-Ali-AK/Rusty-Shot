@@ -686,75 +686,8 @@ fn classify_hotkey_error(err: &str) -> SlotStatus {
     }
 }
 
-fn parse_key_code(token: &str) -> Option<(Code, String)> {
-    let upper = token.trim().to_ascii_uppercase();
-    let code = match upper.as_str() {
-        "A" => Code::KeyA,
-        "B" => Code::KeyB,
-        "C" => Code::KeyC,
-        "D" => Code::KeyD,
-        "E" => Code::KeyE,
-        "F" => Code::KeyF,
-        "G" => Code::KeyG,
-        "H" => Code::KeyH,
-        "I" => Code::KeyI,
-        "J" => Code::KeyJ,
-        "K" => Code::KeyK,
-        "L" => Code::KeyL,
-        "M" => Code::KeyM,
-        "N" => Code::KeyN,
-        "O" => Code::KeyO,
-        "P" => Code::KeyP,
-        "Q" => Code::KeyQ,
-        "R" => Code::KeyR,
-        "S" => Code::KeyS,
-        "T" => Code::KeyT,
-        "U" => Code::KeyU,
-        "V" => Code::KeyV,
-        "W" => Code::KeyW,
-        "X" => Code::KeyX,
-        "Y" => Code::KeyY,
-        "Z" => Code::KeyZ,
-        "0" => Code::Digit0,
-        "1" => Code::Digit1,
-        "2" => Code::Digit2,
-        "3" => Code::Digit3,
-        "4" => Code::Digit4,
-        "5" => Code::Digit5,
-        "6" => Code::Digit6,
-        "7" => Code::Digit7,
-        "8" => Code::Digit8,
-        "9" => Code::Digit9,
-        "F1" => Code::F1,
-        "F2" => Code::F2,
-        "F3" => Code::F3,
-        "F4" => Code::F4,
-        "F5" => Code::F5,
-        "F6" => Code::F6,
-        "F7" => Code::F7,
-        "F8" => Code::F8,
-        "F9" => Code::F9,
-        "F10" => Code::F10,
-        "F11" => Code::F11,
-        "F12" => Code::F12,
-        "PRTSCR" | "PRINTSCREEN" | "PRTSC" | "PRTSCN" | "PRINT" | "SNAPSHOT" => {
-            return Some((Code::PrintScreen, "PrtScr".to_owned()));
-        }
-        "SPACE" => return Some((Code::Space, "Space".to_owned())),
-        "INSERT" | "INS" => return Some((Code::Insert, "Insert".to_owned())),
-        "DELETE" | "DEL" => return Some((Code::Delete, "Delete".to_owned())),
-        "HOME" => return Some((Code::Home, "Home".to_owned())),
-        "END" => return Some((Code::End, "End".to_owned())),
-        "PAGEUP" | "PGUP" => return Some((Code::PageUp, "PageUp".to_owned())),
-        "PAGEDOWN" | "PGDN" => return Some((Code::PageDown, "PageDown".to_owned())),
-        "PAUSE" => return Some((Code::Pause, "Pause".to_owned())),
-        "BACKQUOTE" | "`" | "GRAVE" => return Some((Code::Backquote, "`".to_owned())),
-        _ => return None,
-    };
-    Some((code, upper))
-}
-
-/// Parses a human-readable hotkey like `"PrtScr"` or `"Super+Shift+S"` into a `HotKey` and canonical spec.
+/// Strictly allows ONLY the two supported shortcuts: `PrtScr` and `Super+Shift+S` (`Win+Shift+S`).
+/// All other shortcuts are rejected.
 fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
@@ -762,7 +695,7 @@ fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
     }
 
     let mut mods = Modifiers::empty();
-    let mut key_code: Option<(Code, String)> = None;
+    let mut main_key: Option<&'static str> = None;
 
     for raw in trimmed.split('+') {
         let token = raw.trim();
@@ -770,142 +703,64 @@ fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
             continue;
         }
         match token.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => mods |= Modifiers::CONTROL,
             "shift" => mods |= Modifiers::SHIFT,
-            "alt" => mods |= Modifiers::ALT,
             "super" | "win" | "meta" | "cmd" => mods |= Modifiers::SUPER,
-            _ => {
-                if key_code.is_some() {
-                    return Err(format!("Multiple main keys specified near '{token}'."));
+            "prtscr" | "printscreen" | "prtsc" | "prtscn" | "print" | "snapshot" => {
+                if main_key.is_some() {
+                    return Err("Only PrtScr and Win + Shift + S are supported.".to_owned());
                 }
-                let parsed = parse_key_code(token).ok_or_else(|| {
-                    format!("Unsupported key '{token}'. Try PrtScr, A-Z, 0-9, or F1-F12.")
-                })?;
-                key_code = Some(parsed);
+                main_key = Some("PrtScr");
+            }
+            "s" => {
+                if main_key.is_some() {
+                    return Err("Only PrtScr and Win + Shift + S are supported.".to_owned());
+                }
+                main_key = Some("S");
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported key '{other}'. Only PrtScr and Win + Shift + S are supported."
+                ));
             }
         }
     }
 
-    let (code, key_label) =
-        key_code.ok_or_else(|| "Include a main key (e.g., PrtScr or Win+Shift+S).".to_owned())?;
-
-    let mut parts = Vec::with_capacity(5);
-    if mods.contains(Modifiers::CONTROL) {
-        parts.push("Ctrl".to_owned());
+    match (mods, main_key) {
+        (m, Some("PrtScr")) if m.is_empty() => {
+            Ok((HotKey::new(None, Code::PrintScreen), DEFAULT_SLOT_1.to_owned()))
+        }
+        (m, Some("S")) if m == (Modifiers::SUPER | Modifiers::SHIFT) => Ok((
+            HotKey::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyS),
+            DEFAULT_SLOT_2.to_owned(),
+        )),
+        _ => Err("Only PrtScr and Win + Shift + S are supported.".to_owned()),
     }
-    if mods.contains(Modifiers::ALT) {
-        parts.push("Alt".to_owned());
-    }
-    if mods.contains(Modifiers::SHIFT) {
-        parts.push("Shift".to_owned());
-    }
-    if mods.contains(Modifiers::SUPER) {
-        parts.push("Super".to_owned());
-    }
-    parts.push(key_label);
-
-    let mod_opt = if mods.is_empty() { None } else { Some(mods) };
-    Ok((HotKey::new(mod_opt, code), parts.join("+")))
 }
 
 /// Formats a canonical shortcut spec for friendly UI display.
 fn display_shortcut(spec: &str) -> String {
-    if spec.trim().is_empty() {
-        return "Disabled".to_owned();
-    }
-    spec.split('+')
-        .map(|part| match part.trim().to_ascii_lowercase().as_str() {
-            "super" | "win" | "meta" | "cmd" => "Win",
-            "prtscr" | "printscreen" | "prtsc" | "prtscn" => "PrtScr",
-            "ctrl" | "control" => "Ctrl",
-            "shift" => "Shift",
-            "alt" => "Alt",
-            _ => part.trim(),
-        })
-        .collect::<Vec<_>>()
-        .join(" + ")
-}
-
-fn egui_key_to_token(key: Key) -> Option<&'static str> {
-    match key {
-        Key::A => Some("A"),
-        Key::B => Some("B"),
-        Key::C => Some("C"),
-        Key::D => Some("D"),
-        Key::E => Some("E"),
-        Key::F => Some("F"),
-        Key::G => Some("G"),
-        Key::H => Some("H"),
-        Key::I => Some("I"),
-        Key::J => Some("J"),
-        Key::K => Some("K"),
-        Key::L => Some("L"),
-        Key::M => Some("M"),
-        Key::N => Some("N"),
-        Key::O => Some("O"),
-        Key::P => Some("P"),
-        Key::Q => Some("Q"),
-        Key::R => Some("R"),
-        Key::S => Some("S"),
-        Key::T => Some("T"),
-        Key::U => Some("U"),
-        Key::V => Some("V"),
-        Key::W => Some("W"),
-        Key::X => Some("X"),
-        Key::Y => Some("Y"),
-        Key::Z => Some("Z"),
-        Key::Num0 => Some("0"),
-        Key::Num1 => Some("1"),
-        Key::Num2 => Some("2"),
-        Key::Num3 => Some("3"),
-        Key::Num4 => Some("4"),
-        Key::Num5 => Some("5"),
-        Key::Num6 => Some("6"),
-        Key::Num7 => Some("7"),
-        Key::Num8 => Some("8"),
-        Key::Num9 => Some("9"),
-        Key::F1 => Some("F1"),
-        Key::F2 => Some("F2"),
-        Key::F3 => Some("F3"),
-        Key::F4 => Some("F4"),
-        Key::F5 => Some("F5"),
-        Key::F6 => Some("F6"),
-        Key::F7 => Some("F7"),
-        Key::F8 => Some("F8"),
-        Key::F9 => Some("F9"),
-        Key::F10 => Some("F10"),
-        Key::F11 => Some("F11"),
-        Key::F12 => Some("F12"),
-        Key::Space => Some("Space"),
-        Key::Insert => Some("Insert"),
-        Key::Delete => Some("Delete"),
-        Key::Home => Some("Home"),
-        Key::End => Some("End"),
-        Key::PageUp => Some("PageUp"),
-        Key::PageDown => Some("PageDown"),
-        Key::Backtick => Some("`"),
-        _ => None,
+    match spec.trim() {
+        "" => "Disabled".to_owned(),
+        DEFAULT_SLOT_1 => "PrtScr".to_owned(),
+        DEFAULT_SLOT_2 => "Win + Shift + S".to_owned(),
+        _ => "Disabled".to_owned(),
     }
 }
 
 struct ShortcutSlot {
     default_spec: &'static str,
     spec: String,
-    input_buffer: String,
     hotkey: Option<HotKey>,
     status: SlotStatus,
-    recording: bool,
 }
 
 impl ShortcutSlot {
     fn new(default_spec: &'static str, initial_spec: String) -> Self {
         Self {
             default_spec,
-            input_buffer: initial_spec.clone(),
             spec: initial_spec,
             hotkey: None,
             status: SlotStatus::Disabled,
-            recording: false,
         }
     }
 
@@ -1987,7 +1842,7 @@ impl RustyShotApp {
         if migrated {
             app.set_status(
                 StatusLevel::Info,
-                "Config migrated to v2.1.9 — using PrtScr & Win + Shift + S.",
+                format!("Config migrated to v{APP_VERSION} — using PrtScr & Win + Shift + S."),
             );
         } else {
             app.refresh_idle_status();
@@ -2084,7 +1939,6 @@ impl RustyShotApp {
         let raw_spec = self.slots[idx].spec.trim().to_owned();
         if raw_spec.is_empty() {
             self.slots[idx].spec.clear();
-            self.slots[idx].input_buffer.clear();
             self.slots[idx].status = SlotStatus::Disabled;
             if save_to_disk {
                 self.persist_config();
@@ -2102,7 +1956,6 @@ impl RustyShotApp {
         };
 
         self.slots[idx].spec = canonical.clone();
-        self.slots[idx].input_buffer = canonical.clone();
 
         let Some(manager) = self.hotkey_manager.as_ref() else {
             let reason = if is_wayland_session() {
@@ -3251,55 +3104,10 @@ impl RustyShotApp {
         self.show_about = open;
     }
 
-    fn draw_shortcut_slot_ui(&mut self, ui: &mut Ui, ctx: &Context, idx: usize) {
-        let mut action_apply: Option<String> = None;
-        let mut action_clear = false;
-        let mut action_reset = false;
+    fn draw_shortcut_slot_ui(&mut self, ui: &mut Ui, _ctx: &Context, idx: usize) {
+        let mut action_enable = false;
+        let mut action_disable = false;
         let mut action_force_reregister = false;
-
-        // If this slot is actively recording a key press, capture the next non-modifier key.
-        if self.slots[idx].recording {
-            let captured = ctx.input(|i| {
-                if i.key_pressed(Key::Escape) {
-                    return Some(Err("cancelled"));
-                }
-                for event in &i.events {
-                    if let egui::Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } = event
-                    {
-                        if let Some(tok) = egui_key_to_token(*key) {
-                            let mut parts = Vec::new();
-                            if modifiers.ctrl {
-                                parts.push("Ctrl");
-                            }
-                            if modifiers.alt {
-                                parts.push("Alt");
-                            }
-                            if modifiers.shift {
-                                parts.push("Shift");
-                            }
-                            if modifiers.mac_cmd || modifiers.command && !modifiers.ctrl {
-                                parts.push("Super");
-                            }
-                            parts.push(tok);
-                            return Some(Ok(parts.join("+")));
-                        }
-                    }
-                }
-                None
-            });
-            if let Some(result) = captured {
-                self.slots[idx].recording = false;
-                if let Ok(spec) = result {
-                    self.slots[idx].input_buffer = spec.clone();
-                    action_apply = Some(spec);
-                }
-            }
-        }
 
         EguiFrame::NONE
             .fill(BG_DARK)
@@ -3308,16 +3116,13 @@ impl RustyShotApp {
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 let status = self.slots[idx].status.clone();
+                let fixed_label = display_shortcut(self.slots[idx].default_spec);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!(
-                            "Slot {}  —  {}",
-                            idx + 1,
-                            self.slots[idx].display_label()
-                        ))
-                        .size(13.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
+                        RichText::new(format!("Slot {}  —  {fixed_label}", idx + 1))
+                            .size(13.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
@@ -3340,54 +3145,31 @@ impl RustyShotApp {
 
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.slots[idx].input_buffer)
-                            .hint_text("e.g. PrtScr or Super+Shift+S")
-                            .desired_width(190.0),
-                    );
-                    if ui.button("Apply").clicked() {
-                        action_apply = Some(self.slots[idx].input_buffer.clone());
+                    if self.slots[idx].spec.is_empty() {
+                        if ui.button("Enable").clicked() {
+                            action_enable = true;
+                        }
+                    } else if ui.button("Disable").clicked() {
+                        action_disable = true;
                     }
-                    let rec_label = if self.slots[idx].recording {
-                        "Press key..."
-                    } else {
-                        "Record Key"
-                    };
-                    if ui.button(rec_label).clicked() {
-                        self.slots[idx].recording = !self.slots[idx].recording;
-                    }
-                });
-
-                ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("PrtScr").clicked() {
-                        action_apply = Some(DEFAULT_SLOT_1.to_owned());
-                    }
-                    if ui.small_button("Win + Shift + S").clicked() {
-                        action_apply = Some(DEFAULT_SLOT_2.to_owned());
-                    }
-                    if ui.small_button("Reset Default").clicked() {
-                        action_reset = true;
-                    }
-                    if ui.small_button("Clear / Disable").clicked() {
-                        action_clear = true;
-                    }
-                    if ui.small_button("Force Re-register").clicked() {
+                    if ui.button("Force Re-register").clicked() {
                         action_force_reregister = true;
                     }
                 });
             });
 
-        if let Some(spec) = action_apply {
-            self.slots[idx].spec = spec;
-            self.register_slot(idx, true);
-        } else if action_reset {
+        if action_enable {
             let def = self.slots[idx].default_spec.to_owned();
             self.slots[idx].spec = def;
             self.register_slot(idx, true);
-        } else if action_clear {
+        } else if action_disable {
             self.slots[idx].spec.clear();
             self.register_slot(idx, true);
         } else if action_force_reregister {
+            if self.slots[idx].spec.is_empty() {
+                let def = self.slots[idx].default_spec.to_owned();
+                self.slots[idx].spec = def;
+            }
             self.register_slot(idx, true);
         }
     }
@@ -3572,7 +3354,7 @@ impl RustyShotApp {
                     ui.label(RichText::new("Help").size(14.0).strong().color(TEXT_PRIMARY));
                     ui.label(
                         RichText::new(
-                            "• Default shortcuts: PrtScr and Win + Shift + S. Use Manual Overwrite above if either slot reports a Conflict.\n\
+                            "• Supported shortcuts: ONLY PrtScr and Win + Shift + S. You can enable/disable either slot or click Force Re-register above.\n\
                              • Wayland / unsupported compositors: Bind PrtScr or Win + Shift + S in System Settings → Keyboard → Custom Shortcuts to run:\n\
                              \t  rusty-shot --capture\n\
                              \t(or rusty-shot --capture-mode region|fullscreen|window). It signals the running tray instance instantly with zero duplicate processes.\n\
@@ -3854,8 +3636,8 @@ mod tests {
     }
 
     #[test]
-    fn config_migration_preserves_valid_user_overrides() {
-        let modern = json!({
+    fn config_migration_strips_other_shortcuts_and_preserves_allowed() {
+        let legacy = json!({
             "version": "2.1.9",
             "shortcuts": {
                 "slot_1": "F9",
@@ -3870,9 +3652,10 @@ mod tests {
                 "max_items": 20
             }
         });
-        let (cfg, migrated) = migrate_config_value(&modern);
-        assert!(!migrated);
-        assert_eq!(cfg.slot_1, "F9");
+        let (cfg, migrated) = migrate_config_value(&legacy);
+        assert!(migrated);
+        // Any shortcut other than PrtScr / Win+Shift+S is stripped back to default.
+        assert_eq!(cfg.slot_1, "PrtScr");
         assert_eq!(cfg.slot_2, "");
         assert_eq!(cfg.default_capture_mode, CaptureMode::ActiveWindow);
         assert!(!cfg.cache.enabled);
@@ -3987,6 +3770,11 @@ mod tests {
         assert_eq!(canon2, "Super+Shift+S");
         assert_eq!(display_shortcut(&canon2), "Win + Shift + S");
 
+        // All other shortcuts are strictly rejected.
+        assert!(parse_hotkey("Ctrl+Shift+S").is_err());
+        assert!(parse_hotkey("F9").is_err());
+        assert!(parse_hotkey("Alt+S").is_err());
+        assert!(parse_hotkey("Ctrl+PrtScr").is_err());
         assert!(parse_hotkey("").is_err());
         assert!(parse_hotkey("Shift+").is_err());
     }

@@ -4,7 +4,9 @@ A lightweight, Windows 10–styled screenshot tool written in Rust, inspired by 
 
 ## Features
 
-- **Global Shortcut**: Press `Ctrl+Shift+V` from anywhere (even when minimized to the system tray) to start a Region Snip.
+- **Global Shortcut (with Manual Override)**: Defaults to `Ctrl+Shift+V` from anywhere (even when minimized to the system tray). If a shortcut is inactive or taken by another app, click **Settings / Help** (or the status bar shortcut badge) to enter a custom combo or choose a quick preset (`Ctrl+Shift+S`, `Ctrl+Alt+S`, `Alt+Shift+V`, `Ctrl+Shift+X`, `F9`).
+- **Configurable Shortcut Mode**: Choose whether your global shortcut triggers **Region Snip** or **Full Screen** in **Settings / Help**.
+- **Auto-Copy to Clipboard**: Captures taken via shortcut or toolbar are automatically copied to the clipboard without needing to click Save (toggleable in **Settings / Help**), with persistent clipboard ownership on Linux X11.
 - **System Tray & Minimize-to-Tray**: Tray context menu with **New Capture**, **Show Rusty Shot**, **Start on Login** toggle, and **Exit**. Closing or minimizing the window hides it to the tray instead of exiting.
 - **Auto-Start on Login** (synced between the tray menu and Help dialog):
   - **Windows**: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
@@ -89,11 +91,11 @@ ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool AppDir Rusty-Shot-x86_64.A
 
 ## Automated Releases (GitHub Actions)
 
-Push a tag matching `v*` (for example `git tag v0.1.0 && git push origin v0.1.0`) or manually trigger `.github/workflows/release.yml` to build and attach:
+Push a tag matching `v*` (for example `git tag v2.1.9 && git push origin v2.1.9`) or manually trigger `.github/workflows/release.yml` to build and attach:
 
 - `Rusty-Shot-windows-x86_64.exe`
-- `rusty-shot_amd64.deb`
-- `Rusty-Shot-x86_64.AppImage`
+- `rusty-shot_2.1.9_amd64.deb`
+- `Rusty-Shot-2.1.9-x86_64.AppImage`
 
 ## Notes
 

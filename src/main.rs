@@ -28,7 +28,7 @@ const GITHUB_RELEASES_API: &str =
 
 // Strictly two global shortcut slots:
 const DEFAULT_SLOT_1: &str = "PrtScr";
-const DEFAULT_SLOT_2: &str = "Super+Shift+S";
+const DEFAULT_SLOT_2: &str = "Ctrl+Shift+S";
 
 // Cache bounds and defaults
 const MIN_RETENTION_SECS: u64 = 5 * 60; // 5 minutes
@@ -136,7 +136,7 @@ fn print_cli_help() {
          \t-V, --version                      Print version information and exit\n\
          \t-h, --help                         Print this help message and exit\n\n\
          WAYLAND SHORTCUT TIP:\n\
-         \tBind PrtScr or Win+Shift+S in System Settings -> Keyboard -> Custom Shortcuts\n\
+         \tBind PrtScr or Ctrl+Shift+S in System Settings -> Keyboard -> Custom Shortcuts\n\
          \tto run: rusty-shot --capture"
     );
 }
@@ -173,7 +173,8 @@ impl IpcCommand {
 #[cfg(unix)]
 mod ipc {
     use super::{IpcCommand, Receiver, Sender};
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::Shutdown;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
     use std::time::Duration;
@@ -196,6 +197,7 @@ mod ipc {
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
         if stream.write_all(cmd.encode().as_bytes()).is_ok() {
             let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
             true
         } else {
             false
@@ -203,7 +205,7 @@ mod ipc {
     }
 
     /// Starts the single-instance Unix socket listener on a dedicated blocking thread.
-    /// Zero CPU usage while idle; wakes the UI via `wake_tx` only when a command arrives.
+    /// Zero CPU usage while idle; wakes the UI immediately when a command arrives.
     pub fn start_listener(tx: Sender<IpcCommand>, wake_cb: Box<dyn Fn() + Send + Sync>) {
         let path = socket_path();
         let _ = std::fs::remove_file(&path);
@@ -212,13 +214,14 @@ mod ipc {
         };
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let Ok(mut stream) = stream else {
+                let Ok(stream) = stream else {
                     continue;
                 };
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                let mut buf = String::new();
-                if stream.read_to_string(&mut buf).is_ok() {
-                    if let Some(cmd) = IpcCommand::decode(&buf) {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() {
+                    if let Some(cmd) = IpcCommand::decode(&line) {
                         if tx.send(cmd).is_ok() {
                             wake_cb();
                         }
@@ -686,7 +689,7 @@ fn classify_hotkey_error(err: &str) -> SlotStatus {
     }
 }
 
-/// Strictly allows ONLY the two supported shortcuts: `PrtScr` and `Super+Shift+S` (`Win+Shift+S`).
+/// Strictly allows ONLY the two supported shortcuts: `PrtScr` and `Ctrl+Shift+S`.
 /// All other shortcuts are rejected.
 fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
     let trimmed = spec.trim();
@@ -703,23 +706,23 @@ fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
             continue;
         }
         match token.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => mods |= Modifiers::CONTROL,
             "shift" => mods |= Modifiers::SHIFT,
-            "super" | "win" | "meta" | "cmd" => mods |= Modifiers::SUPER,
             "prtscr" | "printscreen" | "prtsc" | "prtscn" | "print" | "snapshot" => {
                 if main_key.is_some() {
-                    return Err("Only PrtScr and Win + Shift + S are supported.".to_owned());
+                    return Err("Only PrtScr and Ctrl + Shift + S are supported.".to_owned());
                 }
                 main_key = Some("PrtScr");
             }
             "s" => {
                 if main_key.is_some() {
-                    return Err("Only PrtScr and Win + Shift + S are supported.".to_owned());
+                    return Err("Only PrtScr and Ctrl + Shift + S are supported.".to_owned());
                 }
                 main_key = Some("S");
             }
             other => {
                 return Err(format!(
-                    "Unsupported key '{other}'. Only PrtScr and Win + Shift + S are supported."
+                    "Unsupported key '{other}'. Only PrtScr and Ctrl + Shift + S are supported."
                 ));
             }
         }
@@ -729,11 +732,11 @@ fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
         (m, Some("PrtScr")) if m.is_empty() => {
             Ok((HotKey::new(None, Code::PrintScreen), DEFAULT_SLOT_1.to_owned()))
         }
-        (m, Some("S")) if m == (Modifiers::SUPER | Modifiers::SHIFT) => Ok((
-            HotKey::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyS),
+        (m, Some("S")) if m == (Modifiers::CONTROL | Modifiers::SHIFT) => Ok((
+            HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyS),
             DEFAULT_SLOT_2.to_owned(),
         )),
-        _ => Err("Only PrtScr and Win + Shift + S are supported.".to_owned()),
+        _ => Err("Only PrtScr and Ctrl + Shift + S are supported.".to_owned()),
     }
 }
 
@@ -742,7 +745,7 @@ fn display_shortcut(spec: &str) -> String {
     match spec.trim() {
         "" => "Disabled".to_owned(),
         DEFAULT_SLOT_1 => "PrtScr".to_owned(),
-        DEFAULT_SLOT_2 => "Win + Shift + S".to_owned(),
+        DEFAULT_SLOT_2 => "Ctrl + Shift + S".to_owned(),
         _ => "Disabled".to_owned(),
     }
 }
@@ -1199,7 +1202,6 @@ mod autostart {
 
 #[derive(Clone)]
 struct FontInfo {
-    urdu_font: Option<String>,
     emoji_font: Option<String>,
 }
 
@@ -1214,45 +1216,9 @@ fn configure_fonts(ctx: &Context) -> FontInfo {
     let mut fonts = FontDefinitions::default();
 
     #[cfg(windows)]
-    let urdu_candidates: &[(&str, &str)] = &[
-        (
-            "NotoNastaliqUrdu",
-            r"C:\Windows\Fonts\NotoNastaliqUrdu-Regular.ttf",
-        ),
-        ("Tahoma", r"C:\Windows\Fonts\tahoma.ttf"),
-        ("SegoeUISymbol", r"C:\Windows\Fonts\seguisym.ttf"),
-        ("Arial", r"C:\Windows\Fonts\arial.ttf"),
-        ("Nirmala", r"C:\Windows\Fonts\Nirmala.ttf"),
-    ];
-
-    #[cfg(windows)]
     let emoji_candidates: &[(&str, &str)] = &[
         ("SegoeUIEmoji", r"C:\Windows\Fonts\seguiemj.ttf"),
         ("SegoeUISymbolEmoji", r"C:\Windows\Fonts\seguisym.ttf"),
-    ];
-
-    #[cfg(target_os = "linux")]
-    let urdu_candidates: &[(&str, &str)] = &[
-        (
-            "NotoNastaliqUrdu",
-            "/usr/share/fonts/truetype/noto/NotoNastaliqUrdu-Regular.ttf",
-        ),
-        (
-            "NotoNaskhArabic",
-            "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
-        ),
-        (
-            "NotoSansArabic",
-            "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
-        ),
-        (
-            "DejaVuSans",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        ),
-        (
-            "FreeSans",
-            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
-        ),
     ];
 
     #[cfg(target_os = "linux")]
@@ -1272,30 +1238,7 @@ fn configure_fonts(ctx: &Context) -> FontInfo {
     ];
 
     #[cfg(not(any(windows, target_os = "linux")))]
-    let urdu_candidates: &[(&str, &str)] = &[];
-    #[cfg(not(any(windows, target_os = "linux")))]
     let emoji_candidates: &[(&str, &str)] = &[];
-
-    let mut loaded_urdu = None;
-    for (name, path) in urdu_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert((*name).to_owned(), FontData::from_owned(bytes).into());
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .push((*name).to_owned());
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .push((*name).to_owned());
-            loaded_urdu = Some((*name).to_owned());
-            break;
-        }
-    }
 
     let mut loaded_emoji = None;
     for (name, path) in emoji_candidates {
@@ -1320,7 +1263,6 @@ fn configure_fonts(ctx: &Context) -> FontInfo {
 
     ctx.set_fonts(fonts);
     FontInfo {
-        urdu_font: loaded_urdu,
         emoji_font: loaded_emoji,
     }
 }
@@ -1842,7 +1784,7 @@ impl RustyShotApp {
         if migrated {
             app.set_status(
                 StatusLevel::Info,
-                format!("Config migrated to v{APP_VERSION} — using PrtScr & Win + Shift + S."),
+                format!("Config migrated to v{APP_VERSION} — using PrtScr & Ctrl + Shift + S."),
             );
         } else {
             app.refresh_idle_status();
@@ -3067,14 +3009,8 @@ impl RustyShotApp {
                             draw_pakistan_flag(ui, 24.0);
                         }
                     });
-                    // Always show crisp vector Pakistan flag when emoji font isn't loaded;
-                    // also provide compact fallback note if Urdu font missing.
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("احمد / Ahmed")
-                            .size(16.0)
-                            .color(TEXT_PRIMARY),
-                    );
+                    ui.label(RichText::new("Ahmed").size(16.0).color(TEXT_PRIMARY));
                     ui.add_space(12.0);
 
                     ui.hyperlink_to(
@@ -3083,18 +3019,13 @@ impl RustyShotApp {
                     );
 
                     ui.add_space(10.0);
-                    let urdu_status = self
-                        .font_info
-                        .urdu_font
-                        .as_deref()
-                        .unwrap_or("system fallback");
                     let emoji_status = self
                         .font_info
                         .emoji_font
                         .as_deref()
                         .unwrap_or("vector fallback");
                     ui.label(
-                        RichText::new(format!("Fonts: Urdu={urdu_status} • Flag={emoji_status}"))
+                        RichText::new(format!("Flag font: {emoji_status}"))
                             .size(10.5)
                             .color(TEXT_MUTED),
                     );
@@ -3354,8 +3285,8 @@ impl RustyShotApp {
                     ui.label(RichText::new("Help").size(14.0).strong().color(TEXT_PRIMARY));
                     ui.label(
                         RichText::new(
-                            "• Supported shortcuts: ONLY PrtScr and Win + Shift + S. You can enable/disable either slot or click Force Re-register above.\n\
-                             • Wayland / unsupported compositors: Bind PrtScr or Win + Shift + S in System Settings → Keyboard → Custom Shortcuts to run:\n\
+                            "• Supported shortcuts: ONLY PrtScr and Ctrl + Shift + S. You can enable/disable either slot or click Force Re-register above.\n\
+                             • Wayland / unsupported compositors: Bind PrtScr or Ctrl + Shift + S in System Settings → Keyboard → Custom Shortcuts to run:\n\
                              \t  rusty-shot --capture\n\
                              \t(or rusty-shot --capture-mode region|fullscreen|window). It signals the running tray instance instantly with zero duplicate processes.\n\
                              • Cache Retention: Screenshots are stored in your OS cache folder (separate from config) and pruned automatically when older than your retention window or over the MB/item cap.",
@@ -3630,7 +3561,7 @@ mod tests {
         let (cfg, migrated) = migrate_config_value(&legacy);
         assert!(migrated);
         assert_eq!(cfg.slot_1, "PrtScr");
-        assert_eq!(cfg.slot_2, "Super+Shift+S");
+        assert_eq!(cfg.slot_2, "Ctrl+Shift+S");
         assert_eq!(cfg.default_capture_mode, CaptureMode::FullScreen);
         assert!(cfg.cache.enabled);
     }
@@ -3654,7 +3585,7 @@ mod tests {
         });
         let (cfg, migrated) = migrate_config_value(&legacy);
         assert!(migrated);
-        // Any shortcut other than PrtScr / Win+Shift+S is stripped back to default.
+        // Any shortcut other than PrtScr / Ctrl+Shift+S is stripped back to default.
         assert_eq!(cfg.slot_1, "PrtScr");
         assert_eq!(cfg.slot_2, "");
         assert_eq!(cfg.default_capture_mode, CaptureMode::ActiveWindow);
@@ -3766,12 +3697,13 @@ mod tests {
         assert_eq!(canon1, "PrtScr");
         assert_eq!(display_shortcut(&canon1), "PrtScr");
 
-        let (_, canon2) = parse_hotkey("win+shift+s").unwrap();
-        assert_eq!(canon2, "Super+Shift+S");
-        assert_eq!(display_shortcut(&canon2), "Win + Shift + S");
+        let (_, canon2) = parse_hotkey("ctrl+shift+s").unwrap();
+        assert_eq!(canon2, "Ctrl+Shift+S");
+        assert_eq!(display_shortcut(&canon2), "Ctrl + Shift + S");
 
-        // All other shortcuts are strictly rejected.
-        assert!(parse_hotkey("Ctrl+Shift+S").is_err());
+        // All other shortcuts (including Win+Shift+S) are strictly rejected.
+        assert!(parse_hotkey("Super+Shift+S").is_err());
+        assert!(parse_hotkey("win+shift+s").is_err());
         assert!(parse_hotkey("F9").is_err());
         assert!(parse_hotkey("Alt+S").is_err());
         assert!(parse_hotkey("Ctrl+PrtScr").is_err());

@@ -6,14 +6,15 @@ A lightweight, Windows 10–styled screenshot tool written in Rust, inspired by 
 
 - **Only Two Supported Global Shortcuts**:
   - **Slot 1**: `PrtScr` (`PrintScreen`)
-  - **Slot 2**: `Win + Shift + S` (`Super+Shift+S`)
-  - All other shortcuts have been removed and are stripped automatically during config migration.
+  - **Slot 2**: `Ctrl + Shift + S` (`Control+Shift+S`)
+  - All other shortcuts (including `Win + Shift + S`) have been removed and are migrated/stripped automatically.
   - Exact per-slot status (`Active`, `Conflict`, `Unavailable`, `Disabled`) with real OS error messages, **Enable / Disable** toggle, and **Force Re-register**.
 - **Single-Instance CLI Trigger (Wayland Friendly)**:
   - `rusty-shot --capture` — triggers the running tray instance using your default capture mode.
   - `rusty-shot --capture-mode region|fullscreen|window` — triggers a specific mode.
   - `rusty-shot --version` / `rusty-shot --help`
-  - Bind `PrtScr` or `Win + Shift + S` in **System Settings → Keyboard → Custom Shortcuts** to `rusty-shot --capture` when your compositor blocks X11 grabs.
+  - Clicking the app icon in Applications while Rusty Shot is running in the tray immediately brings the window back up.
+  - Bind `PrtScr` or `Ctrl + Shift + S` in **System Settings → Keyboard → Custom Shortcuts** to `rusty-shot --capture` when your compositor blocks X11 grabs.
 - **Instant Auto-Copy & Configurable Capture Modes**:
   - Every capture copies immediately to the OS clipboard with a lightweight `"Copied to clipboard"` toast confirmation.
   - Choose **Default Capture Mode (Shortcut Trigger)** in **Settings & Help**: **Region Snip**, **Full Screen**, or **Active Window** (falls back gracefully to Full Screen if window metadata is unavailable).
@@ -25,7 +26,7 @@ A lightweight, Windows 10–styled screenshot tool written in Rust, inspired by 
   - Tray menu: **New Capture**, **Show Rusty Shot**, **Capture History**, **Start on Login** toggle (`~/.config/autostart/rusty-shot.desktop`), and **Exit**.
   - Event-driven idle behavior: zero continuous repaints while hidden in the tray, and full-resolution buffers are released on hide.
 - **Dark Windows 10 UI & Dialogs**:
-  - **About**: Dynamic version (`v2.3.7`), `"Free Palestine"`, `"Made with Love"` + Pakistan flag (emoji or vector fallback), `"احمد / Ahmed"` (with RTL/Arabic fallback font loading), and clickable link to `https://github.com/Ahmad-Ali-AK/Rusty-Shot`.
+  - **About**: Dynamic version (`v2.3.7`), `"Free Palestine"`, `"Made with Love"` + Pakistan flag (emoji or vector fallback), `"Ahmed"`, and clickable link to `https://github.com/Ahmad-Ali-AK/Rusty-Shot`.
   - **Settings & Help**: Shortcut slot overrides, default capture mode, cache retention, autostart toggle, Wayland instructions, and a non-blocking GitHub Releases update checker.
 
 ## Building from Source (Linux `.deb` & `.AppImage`)
@@ -74,4 +75,4 @@ Push a tag matching `v*` (e.g., `git tag v2.3.7 && git push origin v2.3.7`) or t
 
 ---
 
-Made with Love 🇵🇰 — **احمد / Ahmed** — **Free Palestine**.
+Made with Love 🇵🇰 — **Ahmed** — **Free Palestine**.

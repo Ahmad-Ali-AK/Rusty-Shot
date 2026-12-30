@@ -29,7 +29,7 @@ gtk = "0.19"
 dirs = "6.0"
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
@@ -46,7 +46,7 @@ depends = "$auto, libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1, l
 extended-description = """\
 Rusty Shot is a lightweight, Windows 10-styled screenshot tool inspired by \
 Windows Snip & Sketch. It features strictly two global shortcuts \
-(PrtScr and Win+Shift+S) with conflict status and force re-register, \
+(PrtScr and Ctrl+Shift+S) with conflict status and force re-register, \
 single-instance CLI triggering for Wayland (rusty-shot --capture), \
 instant auto-copy to clipboard, Region Snip / Full Screen / Active Window \
 capture modes, a rolling screenshot cache/history with configurable TTL \

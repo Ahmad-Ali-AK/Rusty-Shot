@@ -6,10 +6,13 @@ All notable changes to **Rusty Shot** are documented in this file.
 
 ### Changed
 - Bumped package version to `2.3.7` across `Cargo.toml`, `Cargo.lock`, `README.md`, and `.github/workflows/release.yml`.
-- Restricted global shortcuts strictly to **PrtScr** and **Win + Shift + S** (`Super+Shift+S`).
+- Updated the second global shortcut from `Win + Shift + S` (which conflicts on Linux Mint) to **`Ctrl + Shift + S`**. Strictly two shortcuts are supported: **`PrtScr`** and **`Ctrl + Shift + S`**.
+- Optimized release builds for smaller package size (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`) and enabled `--comp xz` compression in `scripts/build-appimage.sh`.
+- Fixed clicking the app icon in Applications to reliably reopen the running tray instance (`BufReader::read_line` + `Shutdown::Write` IPC handshake and `StartupNotify=true` in `.desktop`).
 
 ### Removed
-- Removed all other shortcuts, arbitrary key-string parsing, the `Record Key` widget, and alternate shortcut bindings. Any other shortcut in existing config files is automatically stripped during migration.
+- Removed all other shortcuts (including `Win + Shift + S`), arbitrary key-string parsing, the `Record Key` widget, and alternate shortcut bindings.
+- Removed the Urdu script name and Urdu/Arabic font loader from the app and About dialog (displays `Ahmed`).
 
 ## [2.1.9] - 2026-12-30
 

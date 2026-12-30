@@ -45,5 +45,5 @@ else
   fi
 fi
 
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "${TOOL}" "${APPDIR}" "${OUT_FILE}"
+ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "${TOOL}" --comp xz "${APPDIR}" "${OUT_FILE}"
 echo "Built ${OUT_FILE}"

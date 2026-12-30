@@ -1,36 +1,45 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arboard::{Clipboard, ImageData};
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, Context, CornerRadius, CursorIcon, FontData,
-    FontDefinitions, FontFamily, FontId, Frame as EguiFrame, Id, Layout, Margin, Pos2, Rect,
-    RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    FontDefinitions, FontFamily, FontId, Frame as EguiFrame, Id, Key, Layout, Margin, Pos2, Rect,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
     ViewportCommand, Visuals,
 };
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use image::{ColorType, ImageFormat};
+use image::{imageops::FilterType, ColorType, ImageFormat};
+use serde_json::{json, Value};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use xcap::Monitor;
+use xcap::{Monitor, Window as CaptureWindow};
 
 const APP_NAME: &str = "Rusty Shot";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_REPO_URL: &str = "https://github.com/Ahmad-Ali-AK/Rusty-Shot";
 const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/Ahmad-Ali-AK/Rusty-Shot/releases/latest";
-const DEFAULT_SHORTCUT: &str = "Ctrl+Shift+V";
-const SHORTCUT_PRESETS: &[&str] = &[
-    "Ctrl+Shift+S",
-    "Ctrl+Alt+S",
-    "Alt+Shift+V",
-    "Ctrl+Shift+X",
-    "F9",
-];
+
+// Strictly two global shortcut slots:
+const DEFAULT_SLOT_1: &str = "PrtScr";
+const DEFAULT_SLOT_2: &str = "Super+Shift+S";
+
+// Cache bounds and defaults
+const MIN_RETENTION_SECS: u64 = 5 * 60; // 5 minutes
+const MAX_RETENTION_SECS: u64 = 30 * 24 * 3600; // 30 days
+const DEFAULT_RETENTION_VALUE: u64 = 1;
+const DEFAULT_RETENTION_UNIT: RetentionUnit = RetentionUnit::Days;
+const DEFAULT_MAX_CACHE_MB: u64 = 100;
+const DEFAULT_MAX_CACHE_ITEMS: usize = 50;
+const CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60); // 10 minutes
+const THUMBNAIL_MAX_WIDTH: u32 = 240;
+
 const ICON_PNG_BYTES: &[u8] = include_bytes!("../assets/icon.png");
 
 // Windows 10 dark theme palette
@@ -46,11 +55,200 @@ const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF5);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xC2, 0xC2, 0xC2);
 const TEXT_MUTED: Color32 = Color32::from_rgb(0x8C, 0x8C, 0x8C);
 const STATUS_OK: Color32 = Color32::from_rgb(0x4C, 0xC3, 0x8A);
+const STATUS_WARN: Color32 = Color32::from_rgb(0xF0, 0xB4, 0x4C);
 const STATUS_ERR: Color32 = Color32::from_rgb(0xF4, 0x70, 0x67);
 const STATUS_INFO: Color32 = Color32::from_rgb(0x4C, 0xC2, 0xFF);
 
-const MAIN_WIN_SIZE: Vec2 = Vec2::new(920.0, 620.0);
-const MAIN_WIN_MIN_SIZE: Vec2 = Vec2::new(620.0, 420.0);
+const MAIN_WIN_SIZE: Vec2 = Vec2::new(960.0, 640.0);
+const MAIN_WIN_MIN_SIZE: Vec2 = Vec2::new(660.0, 440.0);
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// CLI Parsing & Single-Instance IPC
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliAction {
+    RunGui,
+    ShowVersion,
+    ShowHelp,
+    Capture(Option<CaptureMode>),
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
+    let mut i = 0;
+    let mut capture_requested = false;
+    let mut capture_mode: Option<CaptureMode> = None;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--version" | "-V" => return Ok(CliAction::ShowVersion),
+            "--help" | "-h" => return Ok(CliAction::ShowHelp),
+            "--capture" => {
+                capture_requested = true;
+            }
+            "--capture-mode" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --capture-mode (use region, fullscreen, or window).".to_owned())?;
+                capture_mode = Some(CaptureMode::parse_strict(value)?);
+                capture_requested = true;
+            }
+            _ if arg.starts_with("--capture-mode=") => {
+                let value = &arg["--capture-mode=".len()..];
+                capture_mode = Some(CaptureMode::parse_strict(value)?);
+                capture_requested = true;
+            }
+            other => {
+                return Err(format!(
+                    "Unknown argument '{other}'. Run 'rusty-shot --help' for usage."
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    if capture_requested {
+        Ok(CliAction::Capture(capture_mode))
+    } else {
+        Ok(CliAction::RunGui)
+    }
+}
+
+fn print_cli_help() {
+    println!(
+        "{APP_NAME} v{APP_VERSION}\n\
+         A lightweight, Windows 10-styled screenshot tool.\n\n\
+         USAGE:\n\
+         \trusty-shot [OPTIONS]\n\n\
+         OPTIONS:\n\
+         \t--capture                          Trigger a screenshot using the default mode\n\
+         \t--capture-mode region|fullscreen|window\n\
+         \t                                   Trigger a screenshot in the specified mode\n\
+         \t-V, --version                      Print version information and exit\n\
+         \t-h, --help                         Print this help message and exit\n\n\
+         WAYLAND SHORTCUT TIP:\n\
+         \tBind PrtScr or Win+Shift+S in System Settings -> Keyboard -> Custom Shortcuts\n\
+         \tto run: rusty-shot --capture"
+    );
+}
+
+#[derive(Debug, Clone)]
+enum IpcCommand {
+    Show,
+    Capture(Option<CaptureMode>),
+}
+
+impl IpcCommand {
+    fn encode(&self) -> &'static str {
+        match self {
+            IpcCommand::Show => "SHOW\n",
+            IpcCommand::Capture(None) => "CAPTURE:default\n",
+            IpcCommand::Capture(Some(CaptureMode::Region)) => "CAPTURE:region\n",
+            IpcCommand::Capture(Some(CaptureMode::FullScreen)) => "CAPTURE:fullscreen\n",
+            IpcCommand::Capture(Some(CaptureMode::ActiveWindow)) => "CAPTURE:window\n",
+        }
+    }
+
+    fn decode(line: &str) -> Option<Self> {
+        match line.trim() {
+            "SHOW" => Some(IpcCommand::Show),
+            "CAPTURE:default" => Some(IpcCommand::Capture(None)),
+            "CAPTURE:region" => Some(IpcCommand::Capture(Some(CaptureMode::Region))),
+            "CAPTURE:fullscreen" => Some(IpcCommand::Capture(Some(CaptureMode::FullScreen))),
+            "CAPTURE:window" => Some(IpcCommand::Capture(Some(CaptureMode::ActiveWindow))),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(unix)]
+mod ipc {
+    use super::{IpcCommand, Receiver, Sender};
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    pub fn socket_path() -> PathBuf {
+        #[cfg(target_os = "linux")]
+        let base = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
+        #[cfg(not(target_os = "linux"))]
+        let base = std::env::temp_dir();
+        base.join("rusty-shot.sock")
+    }
+
+    /// Tries to send a command to an already-running Rusty Shot instance.
+    /// Returns `true` if the running instance accepted the message.
+    pub fn try_send(cmd: &IpcCommand) -> bool {
+        let path = socket_path();
+        let Ok(mut stream) = UnixStream::connect(&path) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        if stream.write_all(cmd.encode().as_bytes()).is_ok() {
+            let _ = stream.flush();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Starts the single-instance Unix socket listener on a dedicated blocking thread.
+    /// Zero CPU usage while idle; wakes the UI via `wake_tx` only when a command arrives.
+    pub fn start_listener(tx: Sender<IpcCommand>, wake_cb: Box<dyn Fn() + Send + Sync>) {
+        let path = socket_path();
+        let _ = std::fs::remove_file(&path);
+        let Ok(listener) = UnixListener::bind(&path) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = String::new();
+                if stream.read_to_string(&mut buf).is_ok() {
+                    if let Some(cmd) = IpcCommand::decode(&buf) {
+                        if tx.send(cmd).is_ok() {
+                            wake_cb();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn cleanup() {
+        let _ = std::fs::remove_file(socket_path());
+    }
+
+    #[allow(dead_code)]
+    pub type IpcRx = Receiver<IpcCommand>;
+}
+
+#[cfg(not(unix))]
+mod ipc {
+    use super::{IpcCommand, Sender};
+    pub fn try_send(_cmd: &IpcCommand) -> bool {
+        false
+    }
+    pub fn start_listener(_tx: Sender<IpcCommand>, _wake_cb: Box<dyn Fn() + Send + Sync>) {}
+    pub fn cleanup() {}
+}
+
+// ---------------------------------------------------------------------------
+// Capture Image & Modes
+// ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct CapturedImage {
@@ -97,8 +295,7 @@ impl CapturedImage {
         })
     }
 
-    /// Saves the RGBA buffer directly to PNG without cloning the pixel buffer.
-    fn save_png(&self, path: &std::path::Path) -> Result<(), String> {
+    fn save_png(&self, path: &Path) -> Result<(), String> {
         image::save_buffer_with_format(
             path,
             &self.rgba,
@@ -111,10 +308,11 @@ impl CapturedImage {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CaptureMode {
     Region,
     FullScreen,
+    ActiveWindow,
 }
 
 impl CaptureMode {
@@ -122,13 +320,26 @@ impl CaptureMode {
         match self {
             CaptureMode::Region => "region",
             CaptureMode::FullScreen => "fullscreen",
+            CaptureMode::ActiveWindow => "window",
         }
     }
 
-    fn from_str(s: &str) -> Self {
+    fn from_config_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "fullscreen" | "full" | "screen" => CaptureMode::FullScreen,
+            "window" | "activewindow" | "active_window" | "active" => CaptureMode::ActiveWindow,
             _ => CaptureMode::Region,
+        }
+    }
+
+    fn parse_strict(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "region" => Ok(CaptureMode::Region),
+            "fullscreen" | "full" => Ok(CaptureMode::FullScreen),
+            "window" | "active" => Ok(CaptureMode::ActiveWindow),
+            other => Err(format!(
+                "Invalid capture mode '{other}'. Expected: region, fullscreen, or window."
+            )),
         }
     }
 
@@ -136,25 +347,223 @@ impl CaptureMode {
         match self {
             CaptureMode::Region => "Region Snip",
             CaptureMode::FullScreen => "Full Screen",
+            CaptureMode::ActiveWindow => "Active Window",
         }
     }
 }
 
-#[derive(Clone)]
+// ---------------------------------------------------------------------------
+// Configuration & Migration (Strictly 2 Shortcut Slots + Cache Settings)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetentionUnit {
+    Minutes,
+    Hours,
+    Days,
+}
+
+impl RetentionUnit {
+    fn as_str(self) -> &'static str {
+        match self {
+            RetentionUnit::Minutes => "minutes",
+            RetentionUnit::Hours => "hours",
+            RetentionUnit::Days => "days",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "minutes" | "minute" | "min" | "m" => RetentionUnit::Minutes,
+            "hours" | "hour" | "hr" | "h" => RetentionUnit::Hours,
+            _ => RetentionUnit::Days,
+        }
+    }
+
+    fn multiplier_secs(self) -> u64 {
+        match self {
+            RetentionUnit::Minutes => 60,
+            RetentionUnit::Hours => 3600,
+            RetentionUnit::Days => 24 * 3600,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            RetentionUnit::Minutes => "Minutes",
+            RetentionUnit::Hours => "Hours",
+            RetentionUnit::Days => "Days",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CacheConfig {
+    enabled: bool,
+    retention_value: u64,
+    retention_unit: RetentionUnit,
+    max_size_mb: u64,
+    max_items: usize,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            retention_value: DEFAULT_RETENTION_VALUE,
+            retention_unit: DEFAULT_RETENTION_UNIT,
+            max_size_mb: DEFAULT_MAX_CACHE_MB,
+            max_items: DEFAULT_MAX_CACHE_ITEMS,
+        }
+    }
+}
+
+impl CacheConfig {
+    fn clamped_retention_secs(&self) -> u64 {
+        let raw = self
+            .retention_value
+            .saturating_mul(self.retention_unit.multiplier_secs());
+        raw.clamp(MIN_RETENTION_SECS, MAX_RETENTION_SECS)
+    }
+
+    fn clamp_in_place(&mut self) {
+        let clamped_secs = self.clamped_retention_secs();
+        let unit_secs = self.retention_unit.multiplier_secs();
+        self.retention_value = (clamped_secs / unit_secs).max(1);
+        self.max_size_mb = self.max_size_mb.clamp(5, 2048);
+        self.max_items = self.max_items.clamp(1, 500);
+    }
+
+    fn max_bytes(&self) -> u64 {
+        self.max_size_mb.saturating_mul(1024 * 1024)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct AppConfig {
-    shortcut: String,
+    /// Slot 1 global shortcut spec (empty string means disabled).
+    slot_1: String,
+    /// Slot 2 global shortcut spec (empty string means disabled).
+    slot_2: String,
     default_capture_mode: CaptureMode,
-    auto_copy_clipboard: bool,
+    cache: CacheConfig,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            shortcut: DEFAULT_SHORTCUT.to_owned(),
+            slot_1: DEFAULT_SLOT_1.to_owned(),
+            slot_2: DEFAULT_SLOT_2.to_owned(),
             default_capture_mode: CaptureMode::Region,
-            auto_copy_clipboard: true,
+            cache: CacheConfig::default(),
         }
     }
+}
+
+fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+    }
+    let tmp_path = path.with_extension("json.tmp");
+    {
+        let mut file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("Failed to create temp file: {e}"))?;
+        file.write_all(contents.as_bytes())
+            .map_err(|e| format!("Failed to write temp file: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed to sync temp file: {e}"))?;
+    }
+    std::fs::rename(&tmp_path, path).map_err(|e| format!("Failed to commit config file: {e}"))
+}
+
+/// Pure migration helper: strips legacy/unknown keys, fills defaults for Slot 1 and Slot 2,
+/// and preserves valid user overrides. Returns `(migrated_config, did_migrate)`.
+fn migrate_config_value(value: &Value) -> (AppConfig, bool) {
+    let mut cfg = AppConfig::default();
+    let mut migrated = false;
+
+    let Some(obj) = value.as_object() else {
+        return (cfg, true);
+    };
+
+    // Any legacy/unknown top-level key triggers migration rewrite.
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "shortcuts" | "default_capture_mode" | "cache" | "version"
+        ) {
+            migrated = true;
+        }
+    }
+
+    if let Some(shortcuts) = obj.get("shortcuts").and_then(|v| v.as_object()) {
+        for key in shortcuts.keys() {
+            if !matches!(key.as_str(), "slot_1" | "slot_2") {
+                migrated = true;
+            }
+        }
+        if let Some(s1) = shortcuts.get("slot_1") {
+            if s1.is_null() {
+                cfg.slot_1.clear();
+            } else if let Some(s) = s1.as_str() {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    cfg.slot_1.clear();
+                } else if parse_hotkey(trimmed).is_ok() {
+                    cfg.slot_1 = parse_hotkey(trimmed).map(|(_, c)| c).unwrap_or_default();
+                } else {
+                    migrated = true;
+                }
+            }
+        } else {
+            migrated = true;
+        }
+
+        if let Some(s2) = shortcuts.get("slot_2") {
+            if s2.is_null() {
+                cfg.slot_2.clear();
+            } else if let Some(s) = s2.as_str() {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    cfg.slot_2.clear();
+                } else if parse_hotkey(trimmed).is_ok() {
+                    cfg.slot_2 = parse_hotkey(trimmed).map(|(_, c)| c).unwrap_or_default();
+                } else {
+                    migrated = true;
+                }
+            }
+        } else {
+            migrated = true;
+        }
+    } else {
+        migrated = true;
+    }
+
+    if let Some(m) = obj.get("default_capture_mode").and_then(|v| v.as_str()) {
+        cfg.default_capture_mode = CaptureMode::from_config_str(m);
+    }
+
+    if let Some(cache_obj) = obj.get("cache").and_then(|v| v.as_object()) {
+        if let Some(enabled) = cache_obj.get("enabled").and_then(|v| v.as_bool()) {
+            cfg.cache.enabled = enabled;
+        }
+        if let Some(unit) = cache_obj.get("retention_unit").and_then(|v| v.as_str()) {
+            cfg.cache.retention_unit = RetentionUnit::from_str(unit);
+        }
+        if let Some(val) = cache_obj.get("retention_value").and_then(|v| v.as_u64()) {
+            cfg.cache.retention_value = val;
+        }
+        if let Some(max_mb) = cache_obj.get("max_size_mb").and_then(|v| v.as_u64()) {
+            cfg.cache.max_size_mb = max_mb;
+        }
+        if let Some(max_items) = cache_obj.get("max_items").and_then(|v| v.as_u64()) {
+            cfg.cache.max_items = max_items as usize;
+        }
+        cfg.cache.clamp_in_place();
+    }
+
+    (cfg, migrated)
 }
 
 impl AppConfig {
@@ -174,88 +583,107 @@ impl AppConfig {
         }
     }
 
-    fn load() -> Self {
-        let mut cfg = Self::default();
+    fn load() -> (Self, bool) {
         let Some(path) = Self::path() else {
-            return cfg;
+            return (Self::default(), false);
         };
-        let Ok(content) = std::fs::read_to_string(path) else {
-            return cfg;
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            return (Self::default(), false);
         };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
-            return cfg;
+        let Ok(value) = serde_json::from_str::<Value>(&content) else {
+            return (Self::default(), false);
         };
-        if let Some(s) = json.get("shortcut").and_then(|v| v.as_str()) {
-            if !s.trim().is_empty() {
-                cfg.shortcut = s.trim().to_owned();
-            }
+        let (cfg, migrated) = migrate_config_value(&value);
+        if migrated {
+            let _ = cfg.save();
         }
-        if let Some(m) = json.get("default_capture_mode").and_then(|v| v.as_str()) {
-            cfg.default_capture_mode = CaptureMode::from_str(m);
-        }
-        if let Some(b) = json.get("auto_copy_clipboard").and_then(|v| v.as_bool()) {
-            cfg.auto_copy_clipboard = b;
-        }
-        cfg
+        (cfg, migrated)
     }
 
     fn save(&self) -> Result<(), String> {
         let path = Self::path().ok_or_else(|| "Could not determine config directory".to_owned())?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create config dir: {e}"))?;
-        }
-        let json = serde_json::json!({
-            "shortcut": self.shortcut,
+        let payload = json!({
+            "version": APP_VERSION,
+            "shortcuts": {
+                "slot_1": self.slot_1,
+                "slot_2": self.slot_2,
+            },
             "default_capture_mode": self.default_capture_mode.as_str(),
-            "auto_copy_clipboard": self.auto_copy_clipboard,
+            "cache": {
+                "enabled": self.cache.enabled,
+                "retention_value": self.cache.retention_value,
+                "retention_unit": self.cache.retention_unit.as_str(),
+                "max_size_mb": self.cache.max_size_mb,
+                "max_items": self.cache.max_items,
+            }
         });
-        let text = serde_json::to_string_pretty(&json)
+        let text = serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("Failed to serialize config: {e}"))?;
-        std::fs::write(&path, text).map_err(|e| format!("Failed to write config: {e}"))
+        atomic_write(&path, &text)
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StatusLevel {
-    Info,
-    Success,
-    Error,
+// ---------------------------------------------------------------------------
+// Global Hotkey Parsing, Formatting & Status Classification
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SlotStatus {
+    Active,
+    Conflict(String),
+    Unavailable(String),
+    Disabled,
+    Invalid(String),
 }
 
-struct PendingCapture {
-    mode: CaptureMode,
-    execute_at: Instant,
-    restore_on_cancel: bool,
+impl SlotStatus {
+    fn badge_label(&self) -> &'static str {
+        match self {
+            SlotStatus::Active => "Active",
+            SlotStatus::Conflict(_) => "Conflict",
+            SlotStatus::Unavailable(_) => "Unavailable",
+            SlotStatus::Disabled => "Disabled",
+            SlotStatus::Invalid(_) => "Invalid",
+        }
+    }
+
+    fn color(&self) -> Color32 {
+        match self {
+            SlotStatus::Active => STATUS_OK,
+            SlotStatus::Conflict(_) => STATUS_WARN,
+            SlotStatus::Unavailable(_) => STATUS_ERR,
+            SlotStatus::Disabled => TEXT_MUTED,
+            SlotStatus::Invalid(_) => STATUS_ERR,
+        }
+    }
 }
 
-enum UpdateState {
-    Idle,
-    Checking,
-    UpToDate { version: String },
-    Available { latest: String, url: String },
-    Error(String),
+fn is_wayland_session() -> bool {
+    std::env::var("XDG_SESSION_TYPE")
+        .map(|v| v.eq_ignore_ascii_case("wayland"))
+        .unwrap_or(false)
+        || std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
-enum UpdateMessage {
-    UpToDate { version: String },
-    Available { latest: String, url: String },
-    Error(String),
-}
-
-#[derive(Clone)]
-struct FontInfo {
-    urdu_font: Option<String>,
-    emoji_font: Option<String>,
-}
-
-struct TrayBundle {
-    tray: TrayIcon,
-    id_new_capture: MenuId,
-    id_show: MenuId,
-    id_autostart: MenuId,
-    id_exit: MenuId,
-    autostart_item: CheckMenuItem,
+fn classify_hotkey_error(err: &str) -> SlotStatus {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("already")
+        || lower.contains("registered")
+        || lower.contains("grab")
+        || lower.contains("in use")
+        || lower.contains("busy")
+        || lower.contains("conflict")
+    {
+        SlotStatus::Conflict(err.to_owned())
+    } else if lower.contains("wayland")
+        || lower.contains("unavailable")
+        || lower.contains("unsupported")
+        || lower.contains("cannot connect")
+    {
+        SlotStatus::Unavailable(err.to_owned())
+    } else {
+        SlotStatus::Conflict(err.to_owned())
+    }
 }
 
 fn parse_key_code(token: &str) -> Option<(Code, String)> {
@@ -309,8 +737,8 @@ fn parse_key_code(token: &str) -> Option<(Code, String)> {
         "F10" => Code::F10,
         "F11" => Code::F11,
         "F12" => Code::F12,
-        "PRINTSCREEN" | "PRTSC" | "PRTSCN" | "PRINT" | "SNAPSHOT" => {
-            return Some((Code::PrintScreen, "PrintScreen".to_owned()));
+        "PRTSCR" | "PRINTSCREEN" | "PRTSC" | "PRTSCN" | "PRINT" | "SNAPSHOT" => {
+            return Some((Code::PrintScreen, "PrtScr".to_owned()));
         }
         "SPACE" => return Some((Code::Space, "Space".to_owned())),
         "INSERT" | "INS" => return Some((Code::Insert, "Insert".to_owned())),
@@ -326,7 +754,7 @@ fn parse_key_code(token: &str) -> Option<(Code, String)> {
     Some((code, upper))
 }
 
-/// Parses a human-readable hotkey like "Ctrl+Shift+S" or "F9" into a `HotKey` and canonical label.
+/// Parses a human-readable hotkey like `"PrtScr"` or `"Super+Shift+S"` into a `HotKey` and canonical spec.
 fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
@@ -351,15 +779,15 @@ fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
                     return Err(format!("Multiple main keys specified near '{token}'."));
                 }
                 let parsed = parse_key_code(token).ok_or_else(|| {
-                    format!("Unsupported key '{token}'. Try A-Z, 0-9, F1-F12, or PrintScreen.")
+                    format!("Unsupported key '{token}'. Try PrtScr, A-Z, 0-9, or F1-F12.")
                 })?;
                 key_code = Some(parsed);
             }
         }
     }
 
-    let (code, key_label) = key_code
-        .ok_or_else(|| "Include a main key (e.g., Ctrl+Shift+S, Alt+Shift+V, or F9).".to_owned())?;
+    let (code, key_label) =
+        key_code.ok_or_else(|| "Include a main key (e.g., PrtScr or Win+Shift+S).".to_owned())?;
 
     let mut parts = Vec::with_capacity(5);
     if mods.contains(Modifiers::CONTROL) {
@@ -379,6 +807,428 @@ fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
     let mod_opt = if mods.is_empty() { None } else { Some(mods) };
     Ok((HotKey::new(mod_opt, code), parts.join("+")))
 }
+
+/// Formats a canonical shortcut spec for friendly UI display.
+fn display_shortcut(spec: &str) -> String {
+    if spec.trim().is_empty() {
+        return "Disabled".to_owned();
+    }
+    spec.split('+')
+        .map(|part| match part.trim().to_ascii_lowercase().as_str() {
+            "super" | "win" | "meta" | "cmd" => "Win",
+            "prtscr" | "printscreen" | "prtsc" | "prtscn" => "PrtScr",
+            "ctrl" | "control" => "Ctrl",
+            "shift" => "Shift",
+            "alt" => "Alt",
+            _ => part.trim(),
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+fn egui_key_to_token(key: Key) -> Option<&'static str> {
+    match key {
+        Key::A => Some("A"),
+        Key::B => Some("B"),
+        Key::C => Some("C"),
+        Key::D => Some("D"),
+        Key::E => Some("E"),
+        Key::F => Some("F"),
+        Key::G => Some("G"),
+        Key::H => Some("H"),
+        Key::I => Some("I"),
+        Key::J => Some("J"),
+        Key::K => Some("K"),
+        Key::L => Some("L"),
+        Key::M => Some("M"),
+        Key::N => Some("N"),
+        Key::O => Some("O"),
+        Key::P => Some("P"),
+        Key::Q => Some("Q"),
+        Key::R => Some("R"),
+        Key::S => Some("S"),
+        Key::T => Some("T"),
+        Key::U => Some("U"),
+        Key::V => Some("V"),
+        Key::W => Some("W"),
+        Key::X => Some("X"),
+        Key::Y => Some("Y"),
+        Key::Z => Some("Z"),
+        Key::Num0 => Some("0"),
+        Key::Num1 => Some("1"),
+        Key::Num2 => Some("2"),
+        Key::Num3 => Some("3"),
+        Key::Num4 => Some("4"),
+        Key::Num5 => Some("5"),
+        Key::Num6 => Some("6"),
+        Key::Num7 => Some("7"),
+        Key::Num8 => Some("8"),
+        Key::Num9 => Some("9"),
+        Key::F1 => Some("F1"),
+        Key::F2 => Some("F2"),
+        Key::F3 => Some("F3"),
+        Key::F4 => Some("F4"),
+        Key::F5 => Some("F5"),
+        Key::F6 => Some("F6"),
+        Key::F7 => Some("F7"),
+        Key::F8 => Some("F8"),
+        Key::F9 => Some("F9"),
+        Key::F10 => Some("F10"),
+        Key::F11 => Some("F11"),
+        Key::F12 => Some("F12"),
+        Key::Space => Some("Space"),
+        Key::Insert => Some("Insert"),
+        Key::Delete => Some("Delete"),
+        Key::Home => Some("Home"),
+        Key::End => Some("End"),
+        Key::PageUp => Some("PageUp"),
+        Key::PageDown => Some("PageDown"),
+        Key::Backtick => Some("`"),
+        _ => None,
+    }
+}
+
+struct ShortcutSlot {
+    default_spec: &'static str,
+    spec: String,
+    input_buffer: String,
+    hotkey: Option<HotKey>,
+    status: SlotStatus,
+    recording: bool,
+}
+
+impl ShortcutSlot {
+    fn new(default_spec: &'static str, initial_spec: String) -> Self {
+        Self {
+            default_spec,
+            input_buffer: initial_spec.clone(),
+            spec: initial_spec,
+            hotkey: None,
+            status: SlotStatus::Disabled,
+            recording: false,
+        }
+    }
+
+    fn display_label(&self) -> String {
+        display_shortcut(&self.spec)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rolling Screenshot Cache / History (Separate from Config)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CacheEntry {
+    id: u64,
+    timestamp_secs: u64,
+    mode: String,
+    width: u32,
+    height: u32,
+    byte_size: u64,
+    filename: String,
+}
+
+#[derive(Debug, Default, Clone)]
+struct CacheIndex {
+    entries: Vec<CacheEntry>,
+}
+
+impl CacheIndex {
+    fn total_bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.byte_size).sum()
+    }
+
+    fn to_json_value(&self) -> Value {
+        let items: Vec<Value> = self
+            .entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "timestamp_secs": e.timestamp_secs,
+                    "mode": e.mode,
+                    "width": e.width,
+                    "height": e.height,
+                    "byte_size": e.byte_size,
+                    "filename": e.filename,
+                })
+            })
+            .collect();
+        json!({
+            "version": APP_VERSION,
+            "entries": items,
+        })
+    }
+
+    fn from_json_value(value: &Value) -> Self {
+        let mut entries = Vec::new();
+        if let Some(arr) = value.get("entries").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let (Some(id), Some(ts), Some(mode), Some(w), Some(h), Some(bytes), Some(fname)) = (
+                    obj.get("id").and_then(|v| v.as_u64()),
+                    obj.get("timestamp_secs").and_then(|v| v.as_u64()),
+                    obj.get("mode").and_then(|v| v.as_str()),
+                    obj.get("width").and_then(|v| v.as_u64()),
+                    obj.get("height").and_then(|v| v.as_u64()),
+                    obj.get("byte_size").and_then(|v| v.as_u64()),
+                    obj.get("filename").and_then(|v| v.as_str()),
+                ) else {
+                    continue;
+                };
+                entries.push(CacheEntry {
+                    id,
+                    timestamp_secs: ts,
+                    mode: mode.to_owned(),
+                    width: w as u32,
+                    height: h as u32,
+                    byte_size: bytes,
+                    filename: fname.to_owned(),
+                });
+            }
+        }
+        Self { entries }
+    }
+}
+
+/// Pure pruning logic: removes entries older than `retention_secs`, then evicts oldest
+/// entries until both `max_items` and `max_bytes` caps are satisfied.
+/// Returns the filenames of evicted entries (so callers can unlink them from disk).
+fn prune_cache_entries(
+    entries: &mut Vec<CacheEntry>,
+    now_secs: u64,
+    retention_secs: u64,
+    max_bytes: u64,
+    max_items: usize,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+
+    // 1. TTL expiration
+    let mut i = 0;
+    while i < entries.len() {
+        let age = now_secs.saturating_sub(entries[i].timestamp_secs);
+        if age > retention_secs {
+            removed.push(entries.remove(i).filename);
+        } else {
+            i += 1;
+        }
+    }
+
+    // 2. Sort oldest-first for deterministic eviction
+    entries.sort_by_key(|e| (e.timestamp_secs, e.id));
+
+    // 3. Enforce max item count
+    while entries.len() > max_items {
+        removed.push(entries.remove(0).filename);
+    }
+
+    // 4. Enforce max total size
+    let mut total: u64 = entries.iter().map(|e| e.byte_size).sum();
+    while total > max_bytes && !entries.is_empty() {
+        let oldest = entries.remove(0);
+        total = total.saturating_sub(oldest.byte_size);
+        removed.push(oldest.filename);
+    }
+
+    removed
+}
+
+fn cache_history_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        dirs::cache_dir().map(|d| d.join("rusty-shot").join("history"))
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|p| PathBuf::from(p).join("rusty-shot").join("history"))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
+fn cache_index_path(dir: &Path) -> PathBuf {
+    dir.join("index.json")
+}
+
+fn load_cache_index(dir: &Path) -> CacheIndex {
+    let path = cache_index_path(dir);
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return CacheIndex::default();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&content) else {
+        return CacheIndex::default();
+    };
+    CacheIndex::from_json_value(&value)
+}
+
+fn save_cache_index(dir: &Path, index: &CacheIndex) -> Result<(), String> {
+    let path = cache_index_path(dir);
+    let text = serde_json::to_string_pretty(&index.to_json_value())
+        .map_err(|e| format!("Failed to serialize cache index: {e}"))?;
+    atomic_write(&path, &text)
+}
+
+fn prune_cache_on_disk(cfg: &CacheConfig) -> CacheIndex {
+    let Some(dir) = cache_history_dir() else {
+        return CacheIndex::default();
+    };
+    let mut index = load_cache_index(&dir);
+    if index.entries.is_empty() {
+        return index;
+    }
+
+    // Remove entries whose backing file vanished
+    index.entries.retain(|e| dir.join(&e.filename).exists());
+
+    let removed = prune_cache_entries(
+        &mut index.entries,
+        unix_now_secs(),
+        cfg.clamped_retention_secs(),
+        cfg.max_bytes(),
+        cfg.max_items,
+    );
+
+    for filename in removed {
+        let _ = std::fs::remove_file(dir.join(filename));
+    }
+
+    let _ = save_cache_index(&dir, &index);
+    index
+}
+
+fn write_capture_to_cache(
+    img: &CapturedImage,
+    mode: CaptureMode,
+    cfg: &CacheConfig,
+) -> Result<CacheIndex, String> {
+    let dir = cache_history_dir()
+        .ok_or_else(|| "Could not determine OS cache directory".to_owned())?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create cache dir: {e}"))?;
+
+    let mut index = load_cache_index(&dir);
+    let now = unix_now_secs();
+    let next_id = index
+        .entries
+        .iter()
+        .map(|e| e.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let filename = format!("shot-{now}-{next_id}.png");
+    let full_path = dir.join(&filename);
+
+    img.save_png(&full_path)?;
+    let byte_size = std::fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
+
+    index.entries.push(CacheEntry {
+        id: next_id,
+        timestamp_secs: now,
+        mode: mode.as_str().to_owned(),
+        width: img.width,
+        height: img.height,
+        byte_size,
+        filename,
+    });
+
+    let removed = prune_cache_entries(
+        &mut index.entries,
+        now,
+        cfg.clamped_retention_secs(),
+        cfg.max_bytes(),
+        cfg.max_items,
+    );
+    for old_file in removed {
+        let _ = std::fs::remove_file(dir.join(old_file));
+    }
+
+    save_cache_index(&dir, &index)?;
+    Ok(index)
+}
+
+fn clear_cache_on_disk() -> Result<CacheIndex, String> {
+    let Some(dir) = cache_history_dir() else {
+        return Ok(CacheIndex::default());
+    };
+    let index = load_cache_index(&dir);
+    for entry in &index.entries {
+        let _ = std::fs::remove_file(dir.join(&entry.filename));
+    }
+    let empty = CacheIndex::default();
+    save_cache_index(&dir, &empty)?;
+    Ok(empty)
+}
+
+fn delete_cache_entry_on_disk(id: u64) -> Result<CacheIndex, String> {
+    let Some(dir) = cache_history_dir() else {
+        return Ok(CacheIndex::default());
+    };
+    let mut index = load_cache_index(&dir);
+    if let Some(pos) = index.entries.iter().position(|e| e.id == id) {
+        let entry = index.entries.remove(pos);
+        let _ = std::fs::remove_file(dir.join(entry.filename));
+        save_cache_index(&dir, &index)?;
+    }
+    Ok(index)
+}
+
+fn format_relative_age(ts_secs: u64, now_secs: u64) -> String {
+    let delta = now_secs.saturating_sub(ts_secs);
+    if delta < 60 {
+        format!("{delta}s ago")
+    } else if delta < 3600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86400 {
+        format!("{}h ago", delta / 3600)
+    } else {
+        format!("{}d ago", delta / 86400)
+    }
+}
+
+fn format_mb(bytes: u64) -> String {
+    format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn load_thumbnail_color_image(path: &Path) -> Option<ColorImage> {
+    let bytes = std::fs::read(path).ok()?;
+    let dyn_img = image::load_from_memory_with_format(&bytes, ImageFormat::Png).ok()?;
+    let (w, h) = (dyn_img.width(), dyn_img.height());
+    let thumb = if w > THUMBNAIL_MAX_WIDTH {
+        let new_h = ((h as f64 * THUMBNAIL_MAX_WIDTH as f64) / w as f64)
+            .round()
+            .max(1.0) as u32;
+        dyn_img.resize(THUMBNAIL_MAX_WIDTH, new_h, FilterType::Triangle)
+    } else {
+        dyn_img
+    };
+    let rgba = thumb.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+fn load_full_capture_from_disk(path: &Path) -> Result<CapturedImage, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read cached image: {e}"))?;
+    let dyn_img = image::load_from_memory_with_format(&bytes, ImageFormat::Png)
+        .map_err(|e| format!("Failed to decode cached PNG: {e}"))?;
+    Ok(CapturedImage::from_rgba_image(dyn_img.to_rgba8()))
+}
+
+fn open_folder_in_file_manager(path: &Path) {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
+// ---------------------------------------------------------------------------
+// Autostart
+// ---------------------------------------------------------------------------
 
 mod autostart {
     #[cfg(target_os = "linux")]
@@ -486,6 +1336,16 @@ mod autostart {
             Err("Auto-start is only supported on Windows and Linux".to_owned())
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fonts, Theme & UI Widgets
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct FontInfo {
+    urdu_font: Option<String>,
+    emoji_font: Option<String>,
 }
 
 fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
@@ -656,7 +1516,7 @@ fn accent_button(ui: &mut Ui, label: &str) -> egui::Response {
             f.layout_no_wrap(label.to_owned(), FontId::proportional(13.5), Color32::WHITE)
                 .size()
                 .x
-        }) + 24.0,
+        }) + 22.0,
         30.0,
     );
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
@@ -685,7 +1545,7 @@ fn toolbar_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
             f.layout_no_wrap(label.to_owned(), FontId::proportional(13.0), TEXT_PRIMARY)
                 .size()
                 .x
-        }) + 20.0,
+        }) + 18.0,
         30.0,
     );
     let sense = if enabled {
@@ -729,7 +1589,57 @@ fn toolbar_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
     }
 }
 
-fn setup_tray(autostart_checked: bool, shortcut_label: &str) -> Result<TrayBundle, String> {
+/// Renders a crisp vector Pakistan flag fallback so it looks great even without color emoji fonts.
+fn draw_pakistan_flag(ui: &mut Ui, width: f32) {
+    let height = width * 2.0 / 3.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let p = ui.painter();
+    let white_w = width * 0.25;
+    let green = Color32::from_rgb(0x01, 0x41, 0x1C);
+    let white = Color32::WHITE;
+
+    // White hoist stripe + dark green field
+    p.rect_filled(
+        Rect::from_min_max(rect.min, Pos2::new(rect.min.x + white_w, rect.max.y)),
+        CornerRadius::ZERO,
+        white,
+    );
+    p.rect_filled(
+        Rect::from_min_max(Pos2::new(rect.min.x + white_w, rect.min.y), rect.max),
+        CornerRadius::ZERO,
+        green,
+    );
+    // Crescent (outer white circle + offset inner green circle)
+    let cx = rect.min.x + white_w + (width - white_w) * 0.5;
+    let cy = rect.center().y;
+    let r = height * 0.28;
+    p.circle_filled(Pos2::new(cx, cy), r, white);
+    p.circle_filled(Pos2::new(cx + r * 0.28, cy - r * 0.16), r * 0.85, green);
+    // Small star dot
+    p.circle_filled(Pos2::new(cx + r * 0.58, cy - r * 0.42), r * 0.22, white);
+    p.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(0.5, BORDER_COLOR),
+        StrokeKind::Outside,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// System Tray & Capture Helpers
+// ---------------------------------------------------------------------------
+
+struct TrayBundle {
+    tray: TrayIcon,
+    id_new_capture: MenuId,
+    id_show: MenuId,
+    id_history: MenuId,
+    id_autostart: MenuId,
+    id_exit: MenuId,
+    autostart_item: CheckMenuItem,
+}
+
+fn setup_tray(autostart_checked: bool, tooltip: &str) -> Result<TrayBundle, String> {
     #[cfg(target_os = "linux")]
     {
         gtk::init().map_err(|e| format!("Failed to initialize GTK for tray icon: {e}"))?;
@@ -743,6 +1653,7 @@ fn setup_tray(autostart_checked: bool, shortcut_label: &str) -> Result<TrayBundl
     let menu = Menu::new();
     let new_capture = MenuItem::new("New Capture", true, None);
     let show_item = MenuItem::new("Show Rusty Shot", true, None);
+    let history_item = MenuItem::new("Capture History", true, None);
     let autostart_item = CheckMenuItem::new("Start on Login", true, autostart_checked, None);
     let sep = PredefinedMenuItem::separator();
     let exit_item = MenuItem::new("Exit", true, None);
@@ -750,6 +1661,8 @@ fn setup_tray(autostart_checked: bool, shortcut_label: &str) -> Result<TrayBundl
     menu.append(&new_capture)
         .map_err(|e| format!("Tray menu error: {e}"))?;
     menu.append(&show_item)
+        .map_err(|e| format!("Tray menu error: {e}"))?;
+    menu.append(&history_item)
         .map_err(|e| format!("Tray menu error: {e}"))?;
     menu.append(&autostart_item)
         .map_err(|e| format!("Tray menu error: {e}"))?;
@@ -760,12 +1673,13 @@ fn setup_tray(autostart_checked: bool, shortcut_label: &str) -> Result<TrayBundl
 
     let id_new_capture = new_capture.id().clone();
     let id_show = show_item.id().clone();
+    let id_history = history_item.id().clone();
     let id_autostart = autostart_item.id().clone();
     let id_exit = exit_item.id().clone();
 
     let tray = TrayIconBuilder::new()
         .with_icon(icon)
-        .with_tooltip(format!("{APP_NAME} ({shortcut_label})"))
+        .with_tooltip(tooltip)
         .with_menu(Box::new(menu))
         .build()
         .map_err(|e| format!("Failed to create tray icon: {e}"))?;
@@ -774,6 +1688,7 @@ fn setup_tray(autostart_checked: bool, shortcut_label: &str) -> Result<TrayBundl
         tray,
         id_new_capture,
         id_show,
+        id_history,
         id_autostart,
         id_exit,
         autostart_item,
@@ -795,12 +1710,28 @@ fn capture_primary_screen() -> Result<CapturedImage, String> {
     Ok(CapturedImage::from_rgba_image(img))
 }
 
+/// Captures the currently focused window, falling back to Full Screen with a status note
+/// if window metadata is unavailable on the current compositor.
+fn capture_active_window_or_fallback() -> Result<(CapturedImage, Option<String>), String> {
+    if let Ok(windows) = CaptureWindow::all() {
+        if let Some(focused) = windows
+            .into_iter()
+            .find(|w| w.is_focused().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+        {
+            if let Ok(img) = focused.capture_image() {
+                return Ok((CapturedImage::from_rgba_image(img), None));
+            }
+        }
+    }
+    let fallback = capture_primary_screen()?;
+    Ok((
+        fallback,
+        Some("Active window unavailable on this compositor — captured Full Screen instead.".to_owned()),
+    ))
+}
+
 fn suggested_filename() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("rusty-shot-{secs}.png")
+    format!("rusty-shot-{}.png", unix_now_secs())
 }
 
 fn parse_version_tuple(tag: &str) -> Vec<u64> {
@@ -828,7 +1759,7 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
     false
 }
 
-fn spawn_update_check() -> Receiver<UpdateMessage> {
+fn spawn_update_check(ctx: Context) -> Receiver<UpdateMessage> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let result = (|| -> Result<UpdateMessage, String> {
@@ -841,7 +1772,7 @@ fn spawn_update_check() -> Receiver<UpdateMessage> {
                 .read_to_string()
                 .map_err(|e| format!("Failed to read response: {e}"))?;
 
-            let json: serde_json::Value =
+            let json: Value =
                 serde_json::from_str(&body).map_err(|e| format!("Invalid JSON response: {e}"))?;
             let tag = json
                 .get("tag_name")
@@ -865,25 +1796,71 @@ fn spawn_update_check() -> Receiver<UpdateMessage> {
             }
         })();
 
-        let msg = result.unwrap_or_else(UpdateMessage::Error);
-        let _ = tx.send(msg);
+        let _ = tx.send(result.unwrap_or_else(UpdateMessage::Error));
+        ctx.request_repaint();
     });
     rx
 }
 
+// ---------------------------------------------------------------------------
+// Application State & Background Events
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusLevel {
+    Info,
+    Success,
+    Error,
+}
+
+struct PendingCapture {
+    mode: CaptureMode,
+    execute_at: Instant,
+    restore_on_cancel: bool,
+}
+
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate { version: String },
+    Available { latest: String, url: String },
+    Error(String),
+}
+
+enum UpdateMessage {
+    UpToDate { version: String },
+    Available { latest: String, url: String },
+    Error(String),
+}
+
+struct BackgroundResult {
+    cache_index: Option<CacheIndex>,
+    error: Option<String>,
+}
+
+struct Toast {
+    text: String,
+    level: StatusLevel,
+    expires_at: Instant,
+}
+
 struct RustyShotApp {
-    // Persistent configuration
+    // Config & rolling cache
     config: AppConfig,
+    cache_index: CacheIndex,
+    last_cache_prune: Instant,
+    history_thumbs: Vec<(u64, TextureHandle)>,
+    cache_result_rx: Option<Receiver<BackgroundResult>>,
 
     // Kept alive so Linux X11 clipboard ownership persists across captures
     clipboard: Option<Clipboard>,
 
-    // Capture & preview state
+    // Capture & preview state (dropped on hide to tray to save RAM)
     current_capture: Option<CapturedImage>,
     preview_texture: Option<TextureHandle>,
     app_icon_texture: Option<TextureHandle>,
 
-    // Region snip overlay state
+    // Region snip overlay state (dropped on close/cancel)
     overlay_active: bool,
     overlay_capture: Option<CapturedImage>,
     overlay_texture: Option<TextureHandle>,
@@ -891,26 +1868,29 @@ struct RustyShotApp {
     drag_start: Option<Pos2>,
     drag_current: Option<Pos2>,
 
-    // Delayed capture trigger (lets window hide before screenshot)
+    // Pending capture timer
     pending_capture: Option<PendingCapture>,
 
-    // Window / tray / hotkey state
+    // Window / tray / IPC state
     hidden_to_tray: bool,
     quitting: bool,
     tray: Option<TrayBundle>,
+    ipc_rx: Receiver<IpcCommand>,
+
+    // Strictly 2 global shortcut slots
     hotkey_manager: Option<GlobalHotKeyManager>,
-    active_hotkey: Option<HotKey>,
-    hotkey_label: String,
-    hotkey_active: bool,
-    hotkey_error: Option<String>,
-    shortcut_input: String,
+    slots: [ShortcutSlot; 2],
 
     // Synced auto-start setting
     autostart_enabled: bool,
 
-    // Dialogs & update check
+    // Dialogs & transient toast
+    show_settings: bool,
+    show_history: bool,
     show_about: bool,
-    show_help: bool,
+    toast: Option<Toast>,
+
+    // Update checker
     update_state: UpdateState,
     update_rx: Option<Receiver<UpdateMessage>>,
 
@@ -921,14 +1901,23 @@ struct RustyShotApp {
 }
 
 impl RustyShotApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, startup_capture: Option<CaptureMode>) -> Self {
         apply_win10_dark_theme(&cc.egui_ctx);
         let font_info = configure_fonts(&cc.egui_ctx);
 
-        let config = AppConfig::load();
+        let (config, migrated) = AppConfig::load();
         let autostart_enabled = autostart::is_enabled();
 
-        let tray = match setup_tray(autostart_enabled, &config.shortcut) {
+        let slot_1 = ShortcutSlot::new(DEFAULT_SLOT_1, config.slot_1.clone());
+        let slot_2 = ShortcutSlot::new(DEFAULT_SLOT_2, config.slot_2.clone());
+
+        let initial_tooltip = format!(
+            "{APP_NAME} v{APP_VERSION} ({} / {})",
+            display_shortcut(&config.slot_1),
+            display_shortcut(&config.slot_2)
+        );
+
+        let tray = match setup_tray(autostart_enabled, &initial_tooltip) {
             Ok(t) => Some(t),
             Err(e) => {
                 eprintln!("[Rusty Shot] Tray icon unavailable: {e}");
@@ -936,7 +1925,17 @@ impl RustyShotApp {
             }
         };
 
-        let clipboard = Clipboard::new().ok();
+        let (ipc_tx, ipc_rx) = mpsc::channel();
+        let wake_ctx = cc.egui_ctx.clone();
+        ipc::start_listener(
+            ipc_tx,
+            Box::new(move || {
+                wake_ctx.request_repaint();
+            }),
+        );
+
+        // Lazy startup cache pruning
+        let cache_index = prune_cache_on_disk(&config.cache);
 
         let app_icon_texture = load_app_icon_rgba().map(|(rgba, w, h)| {
             let color_img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
@@ -944,12 +1943,15 @@ impl RustyShotApp {
                 .load_texture("app_icon", color_img, TextureOptions::LINEAR)
         });
 
-        let shortcut_input = config.shortcut.clone();
         let hotkey_manager = GlobalHotKeyManager::new().ok();
 
         let mut app = Self {
             config,
-            clipboard,
+            cache_index,
+            last_cache_prune: Instant::now(),
+            history_thumbs: Vec::new(),
+            cache_result_rx: None,
+            clipboard: Clipboard::new().ok(),
             current_capture: None,
             preview_texture: None,
             app_icon_texture,
@@ -963,15 +1965,14 @@ impl RustyShotApp {
             hidden_to_tray: false,
             quitting: false,
             tray,
+            ipc_rx,
             hotkey_manager,
-            active_hotkey: None,
-            hotkey_label: shortcut_input.clone(),
-            hotkey_active: false,
-            hotkey_error: None,
-            shortcut_input,
+            slots: [slot_1, slot_2],
             autostart_enabled,
+            show_settings: false,
+            show_history: false,
             show_about: false,
-            show_help: false,
+            toast: None,
             update_state: UpdateState::Idle,
             update_rx: None,
             status_text: String::new(),
@@ -979,8 +1980,23 @@ impl RustyShotApp {
             font_info,
         };
 
-        let initial_shortcut = app.config.shortcut.clone();
-        app.register_shortcut(&initial_shortcut, false);
+        app.register_slot(0, false);
+        app.register_slot(1, false);
+        app.update_tray_tooltip();
+
+        if migrated {
+            app.set_status(
+                StatusLevel::Info,
+                "Config migrated to v2.1.9 — using PrtScr & Win + Shift + S.",
+            );
+        } else {
+            app.refresh_idle_status();
+        }
+
+        if let Some(mode) = startup_capture {
+            app.trigger_capture(&cc.egui_ctx, mode, true);
+        }
+
         app
     }
 
@@ -989,102 +2005,160 @@ impl RustyShotApp {
         self.status_text = text.into();
     }
 
-    fn persist_config(&mut self) {
-        if let Err(e) = self.config.save() {
-            self.set_status(StatusLevel::Error, format!("Could not save settings: {e}"));
+    fn show_toast(&mut self, ctx: &Context, level: StatusLevel, text: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            level,
+            expires_at: Instant::now() + Duration::from_secs(3),
+        });
+        ctx.request_repaint_after(Duration::from_secs(3));
+    }
+
+    fn refresh_idle_status(&mut self) {
+        let active_count = self
+            .slots
+            .iter()
+            .filter(|s| matches!(s.status, SlotStatus::Active))
+            .count();
+        if active_count == 2 {
+            self.set_status(
+                StatusLevel::Info,
+                format!(
+                    "Ready — {} or {} to capture.",
+                    self.slots[0].display_label(),
+                    self.slots[1].display_label()
+                ),
+            );
+        } else if active_count == 1 {
+            let active = self
+                .slots
+                .iter()
+                .find(|s| matches!(s.status, SlotStatus::Active))
+                .map(|s| s.display_label())
+                .unwrap_or_default();
+            self.set_status(
+                StatusLevel::Info,
+                format!("Ready — {active} active (1 slot needs attention in Settings)."),
+            );
+        } else if is_wayland_session() {
+            self.set_status(
+                StatusLevel::Error,
+                "Wayland session blocks X11 grabs — bind 'rusty-shot --capture' in System Settings.",
+            );
+        } else {
+            self.set_status(
+                StatusLevel::Error,
+                "Both shortcut slots need attention — open Settings to rebind.",
+            );
         }
     }
 
     fn update_tray_tooltip(&self) {
         if let Some(tray) = &self.tray {
-            let _ = tray
-                .tray
-                .set_tooltip(Some(format!("{APP_NAME} ({})", self.hotkey_label)));
+            let tooltip = format!(
+                "{APP_NAME} v{APP_VERSION} ({} / {})",
+                self.slots[0].display_label(),
+                self.slots[1].display_label()
+            );
+            let _ = tray.tray.set_tooltip(Some(tooltip));
         }
     }
 
-    /// Registers or overwrites the active global shortcut and optionally persists it.
-    fn register_shortcut(&mut self, spec: &str, save_to_disk: bool) {
-        let parsed = parse_hotkey(spec);
-        let (new_hotkey, canonical) = match parsed {
+    fn persist_config(&mut self) {
+        self.config.slot_1 = self.slots[0].spec.clone();
+        self.config.slot_2 = self.slots[1].spec.clone();
+        if let Err(e) = self.config.save() {
+            self.set_status(StatusLevel::Error, format!("Could not save settings: {e}"));
+        }
+    }
+
+    fn unregister_slot(&mut self, idx: usize) {
+        if let (Some(manager), Some(hk)) = (&self.hotkey_manager, self.slots[idx].hotkey.take()) {
+            let _ = manager.unregister(hk);
+        }
+    }
+
+    fn register_slot(&mut self, idx: usize, save_to_disk: bool) {
+        self.unregister_slot(idx);
+
+        let raw_spec = self.slots[idx].spec.trim().to_owned();
+        if raw_spec.is_empty() {
+            self.slots[idx].spec.clear();
+            self.slots[idx].input_buffer.clear();
+            self.slots[idx].status = SlotStatus::Disabled;
+            if save_to_disk {
+                self.persist_config();
+                self.update_tray_tooltip();
+            }
+            return;
+        }
+
+        let (hotkey, canonical) = match parse_hotkey(&raw_spec) {
             Ok(pair) => pair,
             Err(err) => {
-                self.hotkey_error = Some(err.clone());
-                if !self.hotkey_active {
-                    self.set_status(StatusLevel::Error, format!("Invalid shortcut: {err}"));
-                } else {
-                    self.set_status(StatusLevel::Error, err);
-                }
+                self.slots[idx].status = SlotStatus::Invalid(err);
                 return;
             }
         };
 
+        self.slots[idx].spec = canonical.clone();
+        self.slots[idx].input_buffer = canonical.clone();
+
         let Some(manager) = self.hotkey_manager.as_ref() else {
-            let msg = "Global hotkey manager unavailable on this session.".to_owned();
-            self.hotkey_active = false;
-            self.hotkey_error = Some(msg.clone());
-            self.hotkey_label = canonical.clone();
-            self.shortcut_input = canonical;
-            self.set_status(
-                StatusLevel::Error,
-                format!("{msg} Try a shortcut override in Help & Settings."),
-            );
+            let reason = if is_wayland_session() {
+                "Wayland session does not expose global X11 hotkey grabs. Use 'rusty-shot --capture' in System Settings."
+            } else {
+                "Global hotkey backend unavailable in this session."
+            };
+            self.slots[idx].status = SlotStatus::Unavailable(reason.to_owned());
+            if save_to_disk {
+                self.persist_config();
+                self.update_tray_tooltip();
+            }
             return;
         };
 
-        // Try registering the new hotkey first; unregister old only if different.
-        if let Some(old) = self.active_hotkey {
-            let _ = manager.unregister(old);
-        }
-
-        match manager.register(new_hotkey) {
+        match manager.register(hotkey) {
             Ok(()) => {
-                self.active_hotkey = Some(new_hotkey);
-                self.hotkey_active = true;
-                self.hotkey_error = None;
-                self.hotkey_label = canonical.clone();
-                self.shortcut_input = canonical.clone();
-                self.config.shortcut = canonical.clone();
-                self.update_tray_tooltip();
+                self.slots[idx].hotkey = Some(hotkey);
+                self.slots[idx].status = SlotStatus::Active;
                 if save_to_disk {
                     self.persist_config();
+                    self.update_tray_tooltip();
+                    self.set_status(
+                        StatusLevel::Success,
+                        format!(
+                            "Slot {} bound to {}.",
+                            idx + 1,
+                            display_shortcut(&canonical)
+                        ),
+                    );
                 }
-                self.set_status(
-                    if save_to_disk {
-                        StatusLevel::Success
-                    } else {
-                        StatusLevel::Info
-                    },
-                    format!(
-                        "Shortcut {canonical} active — captures {} & copies to clipboard.",
-                        self.config.default_capture_mode.label()
-                    ),
-                );
             }
             Err(e) => {
-                // Attempt to restore previous hotkey if user tried overwriting with an occupied key.
-                let err_msg = format!("Cannot register {canonical}: {e}");
-                self.hotkey_active = false;
-                self.active_hotkey = None;
-                self.hotkey_error = Some(err_msg.clone());
-                self.hotkey_label = canonical.clone();
-                self.shortcut_input = canonical;
-                self.update_tray_tooltip();
-                self.set_status(
-                    StatusLevel::Error,
-                    format!(
-                        "{err_msg} — open Help & Settings to override it."
-                    ),
-                );
+                let err_str = e.to_string();
+                let status = classify_hotkey_error(&err_str);
+                self.slots[idx].status = status;
+                if save_to_disk {
+                    self.persist_config();
+                    self.update_tray_tooltip();
+                    self.set_status(
+                        StatusLevel::Error,
+                        format!(
+                            "Slot {} ({}) failed: {err_str}",
+                            idx + 1,
+                            display_shortcut(&canonical)
+                        ),
+                    );
+                }
             }
         }
     }
 
     fn copy_to_clipboard(&mut self, img: &CapturedImage) -> Result<(), String> {
         if self.clipboard.is_none() {
-            self.clipboard = Some(
-                Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?,
-            );
+            self.clipboard =
+                Some(Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?);
         }
         let clipboard = self.clipboard.as_mut().unwrap();
         let data = ImageData {
@@ -1093,7 +2167,6 @@ impl RustyShotApp {
             bytes: std::borrow::Cow::Borrowed(&img.rgba),
         };
         if let Err(first_err) = clipboard.set_image(data) {
-            // Retry once with a fresh clipboard handle in case the display server reconnected.
             self.clipboard = Clipboard::new().ok();
             if let Some(cb) = self.clipboard.as_mut() {
                 let retry_data = ImageData {
@@ -1129,9 +2202,21 @@ impl RustyShotApp {
         }
     }
 
+    /// Releases heavy GPU/CPU buffers immediately when hiding to tray.
+    fn release_transient_memory(&mut self) {
+        self.preview_texture = None;
+        self.current_capture = None;
+        self.overlay_texture = None;
+        self.overlay_capture = None;
+        self.drag_start = None;
+        self.drag_current = None;
+        self.history_thumbs.clear();
+    }
+
     fn hide_to_tray(&mut self, ctx: &Context) {
         if self.tray.is_some() {
             self.hidden_to_tray = true;
+            self.release_transient_memory();
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
@@ -1175,14 +2260,30 @@ impl RustyShotApp {
     }
 
     fn execute_pending_capture(&mut self, ctx: &Context, pending: PendingCapture) {
-        match capture_primary_screen() {
-            Ok(captured) => match pending.mode {
-                CaptureMode::FullScreen => {
-                    self.finalize_capture(ctx, captured);
+        match pending.mode {
+            CaptureMode::FullScreen => match capture_primary_screen() {
+                Ok(captured) => self.finalize_capture(ctx, captured, CaptureMode::FullScreen, None),
+                Err(e) => {
+                    self.set_status(StatusLevel::Error, e);
+                    self.show_main_window(ctx);
                 }
-                CaptureMode::Region => {
-                    let color_img = captured.to_color_image();
-                    let tex = ctx.load_texture("overlay_bg", color_img, TextureOptions::LINEAR);
+            },
+            CaptureMode::ActiveWindow => match capture_active_window_or_fallback() {
+                Ok((captured, note)) => {
+                    self.finalize_capture(ctx, captured, CaptureMode::ActiveWindow, note)
+                }
+                Err(e) => {
+                    self.set_status(StatusLevel::Error, e);
+                    self.show_main_window(ctx);
+                }
+            },
+            CaptureMode::Region => match capture_primary_screen() {
+                Ok(captured) => {
+                    let tex = ctx.load_texture(
+                        "overlay_bg",
+                        captured.to_color_image(),
+                        TextureOptions::LINEAR,
+                    );
                     self.overlay_capture = Some(captured);
                     self.overlay_texture = Some(tex);
                     self.overlay_active = true;
@@ -1199,40 +2300,67 @@ impl RustyShotApp {
                     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
+                Err(e) => {
+                    self.set_status(StatusLevel::Error, e);
+                    self.show_main_window(ctx);
+                }
             },
-            Err(e) => {
-                self.set_status(StatusLevel::Error, e);
-                self.show_main_window(ctx);
-            }
         }
     }
 
-    fn finalize_capture(&mut self, ctx: &Context, img: CapturedImage) {
+    fn finalize_capture(
+        &mut self,
+        ctx: &Context,
+        img: CapturedImage,
+        mode: CaptureMode,
+        fallback_note: Option<String>,
+    ) {
         let w = img.width;
         let h = img.height;
         let tex = ctx.load_texture("preview", img.to_color_image(), TextureOptions::LINEAR);
 
-        let status = if self.config.auto_copy_clipboard {
-            match self.copy_to_clipboard(&img) {
-                Ok(()) => (
-                    StatusLevel::Success,
-                    format!("Captured {w} × {h} px — auto-saved to clipboard."),
-                ),
-                Err(e) => (
-                    StatusLevel::Error,
-                    format!("Captured {w} × {h} px, clipboard failed: {e}"),
-                ),
+        match self.copy_to_clipboard(&img) {
+            Ok(()) => {
+                let msg = if let Some(note) = fallback_note {
+                    format!("Copied to clipboard ({w} × {h} px). {note}")
+                } else {
+                    format!("Copied to clipboard ({w} × {h} px)")
+                };
+                self.set_status(StatusLevel::Success, &msg);
+                self.show_toast(ctx, StatusLevel::Success, "Copied to clipboard");
             }
-        } else {
-            (
-                StatusLevel::Info,
-                format!("Captured {w} × {h} px (auto-copy disabled)."),
-            )
-        };
+            Err(e) => {
+                let msg = format!("Captured {w} × {h} px, clipboard failed: {e}");
+                self.set_status(StatusLevel::Error, &msg);
+                self.show_toast(ctx, StatusLevel::Error, "Clipboard copy failed");
+            }
+        }
+
+        // Write to rolling disk cache asynchronously on a short-lived worker thread
+        if self.config.cache.enabled {
+            let img_clone = img.clone();
+            let cache_cfg = self.config.cache.clone();
+            let (tx, rx) = mpsc::channel();
+            let wake_ctx = ctx.clone();
+            self.cache_result_rx = Some(rx);
+            std::thread::spawn(move || {
+                let res = match write_capture_to_cache(&img_clone, mode, &cache_cfg) {
+                    Ok(updated) => BackgroundResult {
+                        cache_index: Some(updated),
+                        error: None,
+                    },
+                    Err(err) => BackgroundResult {
+                        cache_index: None,
+                        error: Some(err),
+                    },
+                };
+                let _ = tx.send(res);
+                wake_ctx.request_repaint();
+            });
+        }
 
         self.current_capture = Some(img);
         self.preview_texture = Some(tex);
-        self.set_status(status.0, status.1);
         self.show_main_window(ctx);
     }
 
@@ -1257,10 +2385,7 @@ impl RustyShotApp {
         }
     }
 
-    fn save_current_png(&mut self) {
-        let Some(img) = &self.current_capture else {
-            return;
-        };
+    fn save_image_png(&mut self, img: &CapturedImage) {
         let default_name = suggested_filename();
         let mut dialog = rfd::FileDialog::new()
             .set_title("Save Screenshot As PNG")
@@ -1288,19 +2413,6 @@ impl RustyShotApp {
         }
     }
 
-    fn copy_current_to_clipboard(&mut self) {
-        let Some(img) = self.current_capture.clone() else {
-            return;
-        };
-        match self.copy_to_clipboard(&img) {
-            Ok(()) => self.set_status(
-                StatusLevel::Success,
-                format!("Copied {} × {} px to clipboard.", img.width, img.height),
-            ),
-            Err(e) => self.set_status(StatusLevel::Error, e),
-        }
-    }
-
     fn poll_background_events(&mut self, ctx: &Context) {
         #[cfg(target_os = "linux")]
         {
@@ -1309,7 +2421,23 @@ impl RustyShotApp {
             }
         }
 
-        // Poll tray icon left-clicks
+        // Single-instance IPC triggers
+        let mut ipc_show = false;
+        let mut ipc_capture: Option<Option<CaptureMode>> = None;
+        while let Ok(cmd) = self.ipc_rx.try_recv() {
+            match cmd {
+                IpcCommand::Show => ipc_show = true,
+                IpcCommand::Capture(mode_opt) => ipc_capture = Some(mode_opt),
+            }
+        }
+        if let Some(mode_opt) = ipc_capture {
+            let mode = mode_opt.unwrap_or(self.config.default_capture_mode);
+            self.trigger_capture(ctx, mode, true);
+        } else if ipc_show {
+            self.show_main_window(ctx);
+        }
+
+        // Tray icon left-click
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -1323,9 +2451,10 @@ impl RustyShotApp {
             }
         }
 
-        // Poll tray context menu events
+        // Tray context menu
         let mut clicked_new_capture = false;
         let mut clicked_show = false;
+        let mut clicked_history = false;
         let mut toggled_autostart: Option<bool> = None;
         let mut clicked_exit = false;
 
@@ -1335,6 +2464,8 @@ impl RustyShotApp {
                     clicked_new_capture = true;
                 } else if event.id == tray.id_show {
                     clicked_show = true;
+                } else if event.id == tray.id_history {
+                    clicked_history = true;
                 } else if event.id == tray.id_autostart {
                     toggled_autostart = Some(tray.autostart_item.is_checked());
                 } else if event.id == tray.id_exit {
@@ -1345,10 +2476,15 @@ impl RustyShotApp {
 
         if clicked_exit {
             self.quitting = true;
+            ipc::cleanup();
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
         if clicked_show {
+            self.show_main_window(ctx);
+        }
+        if clicked_history {
+            self.show_history = true;
             self.show_main_window(ctx);
         }
         if let Some(new_state) = toggled_autostart {
@@ -1358,38 +2494,89 @@ impl RustyShotApp {
             self.trigger_capture(ctx, self.config.default_capture_mode, false);
         }
 
-        // Poll global shortcut (triggers configured default capture mode)
-        let active_id = self.active_hotkey.map(|hk| hk.id());
+        // Global hotkey events (strictly 2 slots)
+        let s1_id = self.slots[0].hotkey.map(|h| h.id());
+        let s2_id = self.slots[1].hotkey.map(|h| h.id());
+        let mut hotkey_fired = false;
         while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-            if active_id == Some(event.id) && event.state == HotKeyState::Pressed {
-                self.trigger_capture(ctx, self.config.default_capture_mode, true);
+            if event.state == HotKeyState::Pressed
+                && (s1_id == Some(event.id) || s2_id == Some(event.id))
+            {
+                hotkey_fired = true;
+            }
+        }
+        if hotkey_fired {
+            self.trigger_capture(ctx, self.config.default_capture_mode, true);
+        }
+
+        // Async cache write result
+        if let Some(rx) = &self.cache_result_rx {
+            if let Ok(res) = rx.try_recv() {
+                if let Some(idx) = res.cache_index {
+                    self.cache_index = idx;
+                }
+                if let Some(err) = res.error {
+                    self.set_status(StatusLevel::Error, format!("Cache write error: {err}"));
+                }
+                self.cache_result_rx = None;
             }
         }
 
-        // Poll non-blocking GitHub update check
+        // Async update checker result
         if let Some(rx) = &self.update_rx {
             if let Ok(msg) = rx.try_recv() {
-                match msg {
-                    UpdateMessage::UpToDate { version } => {
-                        self.update_state = UpdateState::UpToDate { version };
-                    }
+                self.update_state = match msg {
+                    UpdateMessage::UpToDate { version } => UpdateState::UpToDate { version },
                     UpdateMessage::Available { latest, url } => {
-                        self.update_state = UpdateState::Available { latest, url };
+                        UpdateState::Available { latest, url }
                     }
-                    UpdateMessage::Error(err) => {
-                        self.update_state = UpdateState::Error(err);
-                    }
-                }
+                    UpdateMessage::Error(err) => UpdateState::Error(err),
+                };
                 self.update_rx = None;
             }
         }
+
+        // Low-frequency cache prune (every 10 minutes, skipped if empty)
+        if !self.cache_index.entries.is_empty()
+            && self.last_cache_prune.elapsed() >= CACHE_PRUNE_INTERVAL
+        {
+            self.cache_index = prune_cache_on_disk(&self.config.cache);
+            self.last_cache_prune = Instant::now();
+        }
+
+        // Expire transient toast
+        if let Some(toast) = &self.toast {
+            if Instant::now() >= toast.expires_at {
+                self.toast = None;
+            }
+        }
     }
+
+    fn ensure_history_thumbnail(&mut self, ctx: &Context, entry: &CacheEntry) -> Option<TextureHandle> {
+        if let Some((_, tex)) = self.history_thumbs.iter().find(|(id, _)| *id == entry.id) {
+            return Some(tex.clone());
+        }
+        let dir = cache_history_dir()?;
+        let path = dir.join(&entry.filename);
+        let color_img = load_thumbnail_color_image(&path)?;
+        let tex = ctx.load_texture(
+            format!("hist_thumb_{}", entry.id),
+            color_img,
+            TextureOptions::LINEAR,
+        );
+        self.history_thumbs.push((entry.id, tex.clone()));
+        Some(tex)
+    }
+
+    // -----------------------------------------------------------------------
+    // UI Drawing
+    // -----------------------------------------------------------------------
 
     fn draw_overlay(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let screen_rect = ui.max_rect();
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.cancel_overlay(&ctx);
             return;
         }
@@ -1517,7 +2704,7 @@ impl RustyShotApp {
                         self.overlay_texture = None;
                         self.drag_start = None;
                         self.drag_current = None;
-                        self.finalize_capture(&ctx, cropped);
+                        self.finalize_capture(&ctx, cropped, CaptureMode::Region, None);
                         return;
                     }
                 }
@@ -1565,7 +2752,7 @@ impl RustyShotApp {
             )
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = 7.0;
 
                     if let Some(icon) = &self.app_icon_texture {
                         ui.image((icon.id(), Vec2::splat(22.0)));
@@ -1576,7 +2763,7 @@ impl RustyShotApp {
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     ui.separator();
                     ui.add_space(4.0);
 
@@ -1586,14 +2773,27 @@ impl RustyShotApp {
                     if accent_button(ui, "Full Screen").clicked() {
                         self.trigger_capture(&ctx, CaptureMode::FullScreen, false);
                     }
+                    if toolbar_button(ui, "Active Window", true).clicked() {
+                        self.trigger_capture(&ctx, CaptureMode::ActiveWindow, false);
+                    }
 
                     ui.add_space(4.0);
                     let has_capture = self.current_capture.is_some();
                     if toolbar_button(ui, "Save As (PNG)", has_capture).clicked() {
-                        self.save_current_png();
+                        if let Some(img) = self.current_capture.clone() {
+                            self.save_image_png(&img);
+                        }
                     }
                     if toolbar_button(ui, "Copy", has_capture).clicked() {
-                        self.copy_current_to_clipboard();
+                        if let Some(img) = self.current_capture.clone() {
+                            match self.copy_to_clipboard(&img) {
+                                Ok(()) => {
+                                    self.set_status(StatusLevel::Success, "Copied to clipboard.");
+                                    self.show_toast(&ctx, StatusLevel::Success, "Copied to clipboard");
+                                }
+                                Err(e) => self.set_status(StatusLevel::Error, e),
+                            }
+                        }
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1601,8 +2801,15 @@ impl RustyShotApp {
                         if toolbar_button(ui, "About", true).clicked() {
                             self.show_about = true;
                         }
-                        if toolbar_button(ui, "Settings / Help", true).clicked() {
-                            self.show_help = true;
+                        if toolbar_button(ui, "Settings & Help", true).clicked() {
+                            self.show_settings = true;
+                        }
+                        let hist_label = format!("History ({})", self.cache_index.entries.len());
+                        if toolbar_button(ui, &hist_label, true).clicked() {
+                            self.show_history = !self.show_history;
+                            if !self.show_history {
+                                self.history_thumbs.clear();
+                            }
                         }
                     });
                 });
@@ -1633,40 +2840,66 @@ impl RustyShotApp {
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let mode_short = self.config.default_capture_mode.label();
-                        let shortcut_badge = if self.hotkey_active {
-                            format!("Shortcut: {} ({mode_short})", self.hotkey_label)
-                        } else {
-                            format!("Shortcut: {} (inactive — click to fix)", self.hotkey_label)
-                        };
-                        let badge_color = if self.hotkey_active {
-                            STATUS_INFO
-                        } else {
-                            STATUS_ERR
-                        };
-                        let resp = ui.add(
-                            egui::Label::new(
-                                RichText::new(shortcut_badge).size(12.0).color(badge_color),
-                            )
-                            .sense(Sense::click()),
-                        );
-                        if resp
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Click to customize shortcut & capture mode")
-                            .clicked()
-                        {
-                            self.show_help = true;
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        for idx in (0..2).rev() {
+                            let label = format!(
+                                "S{}: {} [{}]",
+                                idx + 1,
+                                self.slots[idx].display_label(),
+                                self.slots[idx].status.badge_label()
+                            );
+                            let color = self.slots[idx].status.color();
+                            let resp = ui.add(
+                                egui::Label::new(RichText::new(label).size(11.5).color(color))
+                                    .sense(Sense::click()),
+                            );
+                            if resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Click to configure shortcuts")
+                                .clicked()
+                            {
+                                self.show_settings = true;
+                            }
                         }
                         if let Some(cap) = &self.current_capture {
                             ui.label(
-                                RichText::new(format!("{} × {} px  |", cap.width, cap.height))
-                                    .size(12.0)
+                                RichText::new(format!("{} × {} px", cap.width, cap.height))
+                                    .size(11.5)
                                     .color(TEXT_MUTED),
                             );
                         }
                     });
                 });
             });
+    }
+
+    fn draw_toast(&self, ctx: &Context) {
+        let Some(toast) = &self.toast else {
+            return;
+        };
+        let remaining = toast.expires_at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let accent = match toast.level {
+            StatusLevel::Success => STATUS_OK,
+            StatusLevel::Error => STATUS_ERR,
+            StatusLevel::Info => STATUS_INFO,
+        };
+        egui::Area::new(Id::new("toast_overlay"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -48.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                EguiFrame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(0x22, 0x22, 0x22, 240))
+                    .stroke(Stroke::new(1.0, accent))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(16, 8))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&toast.text).size(13.0).color(Color32::WHITE));
+                    });
+            });
+        ctx.request_repaint_after(remaining.min(Duration::from_millis(250)));
     }
 
     fn draw_preview_area(&mut self, ui: &mut Ui) {
@@ -1700,14 +2933,14 @@ impl RustyShotApp {
                     });
                 } else {
                     ui.vertical_centered(|ui| {
-                        ui.add_space((ui.available_height() * 0.24).max(16.0));
+                        ui.add_space((ui.available_height() * 0.22).max(16.0));
                         EguiFrame::NONE
                             .fill(BG_DARK)
                             .stroke(Stroke::new(1.0, BORDER_COLOR))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(36, 28))
                             .show(ui, |ui| {
-                                ui.set_max_width(440.0);
+                                ui.set_max_width(480.0);
                                 ui.vertical_centered(|ui| {
                                     if let Some(icon) = &self.app_icon_texture {
                                         ui.image((icon.id(), Vec2::splat(64.0)));
@@ -1722,8 +2955,9 @@ impl RustyShotApp {
                                     ui.add_space(6.0);
                                     ui.label(
                                         RichText::new(format!(
-                                            "Press {} anywhere for {} (auto-copied to clipboard),\nor choose a capture mode below.",
-                                            self.hotkey_label,
+                                            "Press {} or {} for {}.\nEvery capture is copied to your clipboard automatically.",
+                                            self.slots[0].display_label(),
+                                            self.slots[1].display_label(),
                                             self.config.default_capture_mode.label()
                                         ))
                                         .size(13.0)
@@ -1731,7 +2965,7 @@ impl RustyShotApp {
                                     );
                                     ui.add_space(18.0);
                                     ui.horizontal(|ui| {
-                                        ui.add_space(64.0);
+                                        ui.add_space(56.0);
                                         if accent_button(ui, "Region Snip").clicked() {
                                             self.trigger_capture(&ctx, CaptureMode::Region, false);
                                         }
@@ -1743,26 +2977,15 @@ impl RustyShotApp {
                                                 false,
                                             );
                                         }
+                                        ui.add_space(8.0);
+                                        if toolbar_button(ui, "Active Window", true).clicked() {
+                                            self.trigger_capture(
+                                                &ctx,
+                                                CaptureMode::ActiveWindow,
+                                                false,
+                                            );
+                                        }
                                     });
-                                    ui.add_space(12.0);
-                                    if !self.hotkey_active {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Shortcut {} is inactive — open Settings / Help to overwrite it.",
-                                                self.hotkey_label
-                                            ))
-                                            .size(11.5)
-                                            .color(STATUS_ERR),
-                                        );
-                                    } else {
-                                        ui.label(
-                                            RichText::new(
-                                                "Captures are copied to your clipboard automatically.",
-                                            )
-                                            .size(11.5)
-                                            .color(TEXT_MUTED),
-                                        );
-                                    }
                                 });
                             });
                     });
@@ -1770,18 +2993,181 @@ impl RustyShotApp {
             });
     }
 
+    fn draw_history_window(&mut self, ctx: &Context) {
+        if !self.show_history {
+            if !self.history_thumbs.is_empty() {
+                self.history_thumbs.clear();
+            }
+            return;
+        }
+        let mut open = self.show_history;
+        let mut to_delete: Option<u64> = None;
+        let mut to_copy: Option<PathBuf> = None;
+        let mut to_save: Option<PathBuf> = None;
+        let mut clear_all = false;
+
+        let now = unix_now_secs();
+        let entries_snapshot: Vec<CacheEntry> =
+            self.cache_index.entries.iter().rev().cloned().collect();
+        let total_bytes = self.cache_index.total_bytes();
+        let cache_dir = cache_history_dir();
+
+        egui::Window::new("Capture History")
+            .id(Id::new("history_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(Vec2::new(620.0, 440.0))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} item(s)  •  {}",
+                            entries_snapshot.len(),
+                            format_mb(total_bytes)
+                        ))
+                        .size(12.5)
+                        .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if toolbar_button(ui, "Clear Cache Now", !entries_snapshot.is_empty())
+                            .clicked()
+                        {
+                            clear_all = true;
+                        }
+                        if let Some(dir) = &cache_dir {
+                            if toolbar_button(ui, "Open Folder", true).clicked() {
+                                open_folder_in_file_manager(dir);
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+
+                if entries_snapshot.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(60.0);
+                        ui.label(
+                            RichText::new("No cached screenshots yet.")
+                                .size(13.5)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                } else {
+                    ScrollArea::vertical().show(ui, |ui| {
+                        for entry in &entries_snapshot {
+                            let path = cache_dir
+                                .as_ref()
+                                .map(|d| d.join(&entry.filename));
+                            EguiFrame::NONE
+                                .fill(BG_DARK)
+                                .stroke(Stroke::new(1.0, BORDER_COLOR))
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if let Some(tex) = self.ensure_history_thumbnail(ctx, entry)
+                                        {
+                                            let sz = tex.size_vec2();
+                                            let scale = (110.0 / sz.x.max(1.0))
+                                                .min(68.0 / sz.y.max(1.0))
+                                                .min(1.0);
+                                            ui.image((tex.id(), sz * scale));
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} × {} px  •  {}",
+                                                    entry.width,
+                                                    entry.height,
+                                                    CaptureMode::from_config_str(&entry.mode)
+                                                        .label()
+                                                ))
+                                                .size(13.0)
+                                                .color(TEXT_PRIMARY),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}  •  {} KB",
+                                                    format_relative_age(entry.timestamp_secs, now),
+                                                    (entry.byte_size + 1023) / 1024
+                                                ))
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                if let Some(p) = &path {
+                                                    if ui.small_button("Copy").clicked() {
+                                                        to_copy = Some(p.clone());
+                                                    }
+                                                    if ui.small_button("Save As").clicked() {
+                                                        to_save = Some(p.clone());
+                                                    }
+                                                }
+                                                if ui.small_button("Delete").clicked() {
+                                                    to_delete = Some(entry.id);
+                                                }
+                                            });
+                                        });
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+                    });
+                }
+            });
+
+        if clear_all {
+            if let Ok(empty) = clear_cache_on_disk() {
+                self.cache_index = empty;
+                self.history_thumbs.clear();
+                self.set_status(StatusLevel::Success, "Capture cache cleared.");
+            }
+        }
+        if let Some(id) = to_delete {
+            if let Ok(updated) = delete_cache_entry_on_disk(id) {
+                self.cache_index = updated;
+                self.history_thumbs.retain(|(tid, _)| *tid != id);
+            }
+        }
+        if let Some(path) = to_copy {
+            match load_full_capture_from_disk(&path) {
+                Ok(img) => match self.copy_to_clipboard(&img) {
+                    Ok(()) => {
+                        self.set_status(StatusLevel::Success, "Copied cached image to clipboard.");
+                        self.show_toast(ctx, StatusLevel::Success, "Copied to clipboard");
+                    }
+                    Err(e) => self.set_status(StatusLevel::Error, e),
+                },
+                Err(e) => self.set_status(StatusLevel::Error, e),
+            }
+        }
+        if let Some(path) = to_save {
+            match load_full_capture_from_disk(&path) {
+                Ok(img) => self.save_image_png(&img),
+                Err(e) => self.set_status(StatusLevel::Error, e),
+            }
+        }
+
+        if !open {
+            self.history_thumbs.clear();
+        }
+        self.show_history = open;
+    }
+
     fn draw_about_dialog(&mut self, ctx: &Context) {
         if !self.show_about {
             return;
         }
         let mut open = self.show_about;
-        egui::Window::new("About Rusty Shot")
+        egui::Window::new(format!("About {APP_NAME}"))
             .id(Id::new("about_dialog"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(380.0, 300.0))
+            .fixed_size(Vec2::new(400.0, 320.0))
             .show(ctx, |ui| {
                 ui.add_space(6.0);
                 ui.vertical_centered(|ui| {
@@ -1796,7 +3182,7 @@ impl RustyShotApp {
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(
-                        RichText::new(format!("Version {APP_VERSION}"))
+                        RichText::new(format!("v{APP_VERSION}"))
                             .size(13.0)
                             .color(TEXT_MUTED),
                     );
@@ -1811,11 +3197,25 @@ impl RustyShotApp {
                             .color(STATUS_OK),
                     );
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Made with Love \u{1F1F5}\u{1F1F0}")
-                            .size(14.0)
-                            .color(TEXT_PRIMARY),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.add_space(112.0);
+                        ui.label(
+                            RichText::new("Made with Love")
+                                .size(14.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        if self.font_info.emoji_font.is_some() {
+                            ui.label(
+                                RichText::new("\u{1F1F5}\u{1F1F0}")
+                                    .size(14.0)
+                                    .color(TEXT_PRIMARY),
+                            );
+                        } else {
+                            draw_pakistan_flag(ui, 24.0);
+                        }
+                    });
+                    // Always show crisp vector Pakistan flag when emoji font isn't loaded;
+                    // also provide compact fallback note if Urdu font missing.
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("احمد / Ahmed")
@@ -1829,19 +3229,19 @@ impl RustyShotApp {
                         GITHUB_REPO_URL,
                     );
 
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
                     let urdu_status = self
                         .font_info
                         .urdu_font
                         .as_deref()
-                        .unwrap_or("system default");
+                        .unwrap_or("system fallback");
                     let emoji_status = self
                         .font_info
                         .emoji_font
                         .as_deref()
-                        .unwrap_or("system default");
+                        .unwrap_or("vector fallback");
                     ui.label(
-                        RichText::new(format!("Fonts: Urdu={urdu_status} • Emoji={emoji_status}"))
+                        RichText::new(format!("Fonts: Urdu={urdu_status} • Flag={emoji_status}"))
                             .size(10.5)
                             .color(TEXT_MUTED),
                     );
@@ -1851,238 +3251,418 @@ impl RustyShotApp {
         self.show_about = open;
     }
 
-    fn draw_help_dialog(&mut self, ctx: &Context) {
-        if !self.show_help {
-            return;
+    fn draw_shortcut_slot_ui(&mut self, ui: &mut Ui, ctx: &Context, idx: usize) {
+        let mut action_apply: Option<String> = None;
+        let mut action_clear = false;
+        let mut action_reset = false;
+        let mut action_force_reregister = false;
+
+        // If this slot is actively recording a key press, capture the next non-modifier key.
+        if self.slots[idx].recording {
+            let captured = ctx.input(|i| {
+                if i.key_pressed(Key::Escape) {
+                    return Some(Err("cancelled"));
+                }
+                for event in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    {
+                        if let Some(tok) = egui_key_to_token(*key) {
+                            let mut parts = Vec::new();
+                            if modifiers.ctrl {
+                                parts.push("Ctrl");
+                            }
+                            if modifiers.alt {
+                                parts.push("Alt");
+                            }
+                            if modifiers.shift {
+                                parts.push("Shift");
+                            }
+                            if modifiers.mac_cmd || modifiers.command && !modifiers.ctrl {
+                                parts.push("Super");
+                            }
+                            parts.push(tok);
+                            return Some(Ok(parts.join("+")));
+                        }
+                    }
+                }
+                None
+            });
+            if let Some(result) = captured {
+                self.slots[idx].recording = false;
+                if let Ok(spec) = result {
+                    self.slots[idx].input_buffer = spec.clone();
+                    action_apply = Some(spec);
+                }
+            }
         }
-        let mut open = self.show_help;
-        let mut toggle_changed: Option<bool> = None;
-        let mut apply_shortcut_spec: Option<String> = None;
-        let mut config_dirty = false;
 
-        egui::Window::new("Help & Settings")
-            .id(Id::new("help_dialog"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(510.0)
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-
-                // --- Shortcut Override ---
-                ui.label(
-                    RichText::new("Global Shortcut (Manual Override)")
-                        .size(13.5)
+        EguiFrame::NONE
+            .fill(BG_DARK)
+            .stroke(Stroke::new(1.0, BORDER_COLOR))
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                let status = self.slots[idx].status.clone();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Slot {}  —  {}",
+                            idx + 1,
+                            self.slots[idx].display_label()
+                        ))
+                        .size(13.0)
                         .strong()
                         .color(TEXT_PRIMARY),
-                );
-                let state_text = if self.hotkey_active {
-                    format!("Active: {}", self.hotkey_label)
-                } else {
-                    format!("Inactive: {}", self.hotkey_label)
-                };
-                let state_color = if self.hotkey_active {
-                    STATUS_OK
-                } else {
-                    STATUS_ERR
-                };
-                ui.label(RichText::new(state_text).size(12.0).color(state_color));
-                if let Some(err) = &self.hotkey_error {
-                    ui.label(RichText::new(err).size(11.5).color(STATUS_ERR));
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(status.badge_label())
+                                .size(12.0)
+                                .strong()
+                                .color(status.color()),
+                        );
+                    });
+                });
+
+                match &status {
+                    SlotStatus::Conflict(msg)
+                    | SlotStatus::Unavailable(msg)
+                    | SlotStatus::Invalid(msg) => {
+                        ui.label(RichText::new(msg).size(11.0).color(status.color()));
+                    }
+                    _ => {}
                 }
 
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.shortcut_input)
-                            .hint_text("e.g. Ctrl+Shift+S, Ctrl+Alt+S, F9")
-                            .desired_width(240.0),
+                        egui::TextEdit::singleline(&mut self.slots[idx].input_buffer)
+                            .hint_text("e.g. PrtScr or Super+Shift+S")
+                            .desired_width(190.0),
                     );
-                    if accent_button(ui, "Apply Shortcut").clicked() {
-                        apply_shortcut_spec = Some(self.shortcut_input.clone());
+                    if ui.button("Apply").clicked() {
+                        action_apply = Some(self.slots[idx].input_buffer.clone());
                     }
-                    if toolbar_button(ui, "Retry", true).clicked() {
-                        apply_shortcut_spec = Some(self.shortcut_input.clone());
+                    let rec_label = if self.slots[idx].recording {
+                        "Press key..."
+                    } else {
+                        "Record Key"
+                    };
+                    if ui.button(rec_label).clicked() {
+                        self.slots[idx].recording = !self.slots[idx].recording;
                     }
                 });
 
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Presets:").size(11.5).color(TEXT_MUTED));
-                    for preset in SHORTCUT_PRESETS {
-                        if ui.small_button(*preset).clicked() {
-                            self.shortcut_input = (*preset).to_owned();
-                            apply_shortcut_spec = Some((*preset).to_owned());
-                        }
+                    if ui.small_button("PrtScr").clicked() {
+                        action_apply = Some(DEFAULT_SLOT_1.to_owned());
                     }
-                });
-
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                // --- Default Capture Mode for Shortcut ---
-                ui.label(
-                    RichText::new("Default Shortcut Capture Mode")
-                        .size(13.5)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.horizontal(|ui| {
-                    if ui
-                        .radio_value(
-                            &mut self.config.default_capture_mode,
-                            CaptureMode::Region,
-                            "Region Snip (click-and-drag overlay)",
-                        )
-                        .changed()
-                    {
-                        config_dirty = true;
+                    if ui.small_button("Win + Shift + S").clicked() {
+                        action_apply = Some(DEFAULT_SLOT_2.to_owned());
                     }
-                    if ui
-                        .radio_value(
-                            &mut self.config.default_capture_mode,
-                            CaptureMode::FullScreen,
-                            "Full Screen",
-                        )
-                        .changed()
-                    {
-                        config_dirty = true;
+                    if ui.small_button("Reset Default").clicked() {
+                        action_reset = true;
                     }
-                });
-                if ui
-                    .checkbox(
-                        &mut self.config.auto_copy_clipboard,
-                        "Automatically copy screenshots to clipboard (no manual save click needed)",
-                    )
-                    .changed()
-                {
-                    config_dirty = true;
-                }
-
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                // --- Startup ---
-                ui.label(
-                    RichText::new("Startup")
-                        .size(13.5)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                let mut checked = self.autostart_enabled;
-                if ui
-                    .checkbox(&mut checked, "Start on Login (synced with tray menu)")
-                    .changed()
-                {
-                    toggle_changed = Some(checked);
-                }
-
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                // --- Quick Help ---
-                help_section(
-                    ui,
-                    "How It Works",
-                    "Closing or minimizing hides Rusty Shot to the system tray. Trigger captures anytime using your active shortcut or tray menu. Every capture is previewed and automatically copied to your clipboard when enabled; use Save As (PNG) to export a file.",
-                );
-
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                // --- Updates ---
-                ui.label(
-                    RichText::new("Updates")
-                        .size(13.5)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.horizontal(|ui| {
-                    let is_checking = matches!(self.update_state, UpdateState::Checking);
-                    if toolbar_button(
-                        ui,
-                        if is_checking {
-                            "Checking..."
-                        } else {
-                            "Check for Updates"
-                        },
-                        !is_checking,
-                    )
-                    .clicked()
-                    {
-                        self.update_state = UpdateState::Checking;
-                        self.update_rx = Some(spawn_update_check());
+                    if ui.small_button("Clear / Disable").clicked() {
+                        action_clear = true;
                     }
-
-                    match &self.update_state {
-                        UpdateState::Idle => {
-                            ui.label(
-                                RichText::new(format!("Current: v{APP_VERSION}"))
-                                    .size(12.0)
-                                    .color(TEXT_MUTED),
-                            );
-                        }
-                        UpdateState::Checking => {
-                            ui.spinner();
-                            ui.label(
-                                RichText::new("Querying GitHub Releases...")
-                                    .size(12.0)
-                                    .color(TEXT_SECONDARY),
-                            );
-                        }
-                        UpdateState::UpToDate { version } => {
-                            ui.label(
-                                RichText::new(format!("Up to date ({version})"))
-                                    .size(12.0)
-                                    .color(STATUS_OK),
-                            );
-                        }
-                        UpdateState::Available { latest, url } => {
-                            ui.label(
-                                RichText::new(format!("Update available: {latest}"))
-                                    .size(12.0)
-                                    .color(STATUS_INFO),
-                            );
-                            ui.hyperlink_to("Download", url);
-                        }
-                        UpdateState::Error(err) => {
-                            ui.label(RichText::new(err).size(12.0).color(STATUS_ERR));
-                        }
+                    if ui.small_button("Force Re-register").clicked() {
+                        action_force_reregister = true;
                     }
                 });
             });
 
-        if let Some(spec) = apply_shortcut_spec {
-            self.register_shortcut(&spec, true);
+        if let Some(spec) = action_apply {
+            self.slots[idx].spec = spec;
+            self.register_slot(idx, true);
+        } else if action_reset {
+            let def = self.slots[idx].default_spec.to_owned();
+            self.slots[idx].spec = def;
+            self.register_slot(idx, true);
+        } else if action_clear {
+            self.slots[idx].spec.clear();
+            self.register_slot(idx, true);
+        } else if action_force_reregister {
+            self.register_slot(idx, true);
         }
+    }
+
+    fn draw_settings_help_dialog(&mut self, ctx: &Context) {
+        if !self.show_settings {
+            return;
+        }
+        let mut open = self.show_settings;
+        let mut config_dirty = false;
+        let mut autostart_changed: Option<bool> = None;
+        let mut clear_cache_now = false;
+
+        egui::Window::new("Settings & Help")
+            .id(Id::new("settings_help_dialog"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(Vec2::new(560.0, 620.0))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ScrollArea::vertical().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 7.0;
+
+                    // 1. Two Global Shortcut Slots
+                    ui.label(
+                        RichText::new("Global Shortcuts (2 Slots)")
+                            .size(14.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    self.draw_shortcut_slot_ui(ui, ctx, 0);
+                    self.draw_shortcut_slot_ui(ui, ctx, 1);
+
+                    ui.separator();
+
+                    // 2. Default Capture Mode
+                    ui.label(
+                        RichText::new("Default Capture Mode (Shortcut Trigger)")
+                            .size(14.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.horizontal(|ui| {
+                        for mode in [
+                            CaptureMode::Region,
+                            CaptureMode::FullScreen,
+                            CaptureMode::ActiveWindow,
+                        ] {
+                            if ui
+                                .radio_value(&mut self.config.default_capture_mode, mode, mode.label())
+                                .changed()
+                            {
+                                config_dirty = true;
+                            }
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Every capture is copied to the OS clipboard automatically with no extra click.",
+                        )
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                    );
+
+                    ui.separator();
+
+                    // 3. Cache / History Retention
+                    ui.label(
+                        RichText::new("Cache / History")
+                            .size(14.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    if ui
+                        .checkbox(&mut self.config.cache.enabled, "Enable rolling screenshot cache")
+                        .changed()
+                    {
+                        config_dirty = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Retention:");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.config.cache.retention_value)
+                                    .range(1..=43_200),
+                            )
+                            .changed()
+                        {
+                            self.config.cache.clamp_in_place();
+                            config_dirty = true;
+                        }
+                        egui::ComboBox::from_id_salt("retention_unit_combo")
+                            .selected_text(self.config.cache.retention_unit.label())
+                            .show_ui(ui, |ui| {
+                                for unit in [
+                                    RetentionUnit::Minutes,
+                                    RetentionUnit::Hours,
+                                    RetentionUnit::Days,
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.cache.retention_unit,
+                                            unit,
+                                            unit.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.config.cache.clamp_in_place();
+                                        config_dirty = true;
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Presets:").size(11.5).color(TEXT_MUTED));
+                        let presets = [
+                            ("15 min", 15, RetentionUnit::Minutes),
+                            ("1 hr", 1, RetentionUnit::Hours),
+                            ("6 hr", 6, RetentionUnit::Hours),
+                            ("1 day", 1, RetentionUnit::Days),
+                            ("3 days", 3, RetentionUnit::Days),
+                            ("7 days", 7, RetentionUnit::Days),
+                            ("30 days", 30, RetentionUnit::Days),
+                        ];
+                        for (lbl, val, unit) in presets {
+                            if ui.small_button(lbl).clicked() {
+                                self.config.cache.retention_value = val;
+                                self.config.cache.retention_unit = unit;
+                                self.config.cache.clamp_in_place();
+                                config_dirty = true;
+                            }
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Max size (MB):");
+                        if ui
+                            .add(egui::DragValue::new(&mut self.config.cache.max_size_mb).range(5..=2048))
+                            .changed()
+                        {
+                            config_dirty = true;
+                        }
+                        ui.add_space(12.0);
+                        ui.label("Max items:");
+                        if ui
+                            .add(egui::DragValue::new(&mut self.config.cache.max_items).range(1..=500))
+                            .changed()
+                        {
+                            config_dirty = true;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        let count = self.cache_index.entries.len();
+                        let mb = format_mb(self.cache_index.total_bytes());
+                        if ui.button("Clear Cache Now").clicked() {
+                            clear_cache_now = true;
+                        }
+                        ui.label(
+                            RichText::new(format!("{count} item(s) • {mb}"))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+
+                    ui.separator();
+
+                    // 4. Startup
+                    let mut checked = self.autostart_enabled;
+                    if ui
+                        .checkbox(&mut checked, "Start on Login (synced with tray menu)")
+                        .changed()
+                    {
+                        autostart_changed = Some(checked);
+                    }
+
+                    ui.separator();
+
+                    // 5. Help Documentation
+                    ui.label(RichText::new("Help").size(14.0).strong().color(TEXT_PRIMARY));
+                    ui.label(
+                        RichText::new(
+                            "• Default shortcuts: PrtScr and Win + Shift + S. Use Manual Overwrite above if either slot reports a Conflict.\n\
+                             • Wayland / unsupported compositors: Bind PrtScr or Win + Shift + S in System Settings → Keyboard → Custom Shortcuts to run:\n\
+                             \t  rusty-shot --capture\n\
+                             \t(or rusty-shot --capture-mode region|fullscreen|window). It signals the running tray instance instantly with zero duplicate processes.\n\
+                             • Cache Retention: Screenshots are stored in your OS cache folder (separate from config) and pruned automatically when older than your retention window or over the MB/item cap.",
+                        )
+                        .size(12.0)
+                        .color(TEXT_SECONDARY),
+                    );
+
+                    ui.separator();
+
+                    // 6. Non-blocking Update Check
+                    ui.label(
+                        RichText::new("Updates")
+                            .size(14.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.horizontal(|ui| {
+                        let checking = matches!(self.update_state, UpdateState::Checking);
+                        if toolbar_button(
+                            ui,
+                            if checking {
+                                "Checking..."
+                            } else {
+                                "Check for Updates"
+                            },
+                            !checking,
+                        )
+                        .clicked()
+                        {
+                            self.update_state = UpdateState::Checking;
+                            self.update_rx = Some(spawn_update_check(ctx.clone()));
+                        }
+
+                        match &self.update_state {
+                            UpdateState::Idle => {
+                                ui.label(
+                                    RichText::new(format!("Current: v{APP_VERSION}"))
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                            UpdateState::Checking => {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Querying GitHub Releases...")
+                                        .size(12.0)
+                                        .color(TEXT_SECONDARY),
+                                );
+                            }
+                            UpdateState::UpToDate { version } => {
+                                ui.label(
+                                    RichText::new(format!("Up to date ({version})"))
+                                        .size(12.0)
+                                        .color(STATUS_OK),
+                                );
+                            }
+                            UpdateState::Available { latest, url } => {
+                                ui.label(
+                                    RichText::new(format!("Update available: {latest}"))
+                                        .size(12.0)
+                                        .color(STATUS_INFO),
+                                );
+                                ui.hyperlink_to("Download", url);
+                            }
+                            UpdateState::Error(err) => {
+                                ui.label(RichText::new(err).size(12.0).color(STATUS_ERR));
+                            }
+                        }
+                    });
+                });
+            });
+
         if config_dirty {
             self.persist_config();
-            self.set_status(
-                StatusLevel::Success,
-                format!(
-                    "Settings saved — shortcut mode: {}, auto-copy: {}.",
-                    self.config.default_capture_mode.label(),
-                    if self.config.auto_copy_clipboard {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                ),
-            );
+            self.cache_index = prune_cache_on_disk(&self.config.cache);
         }
-        if let Some(new_val) = toggle_changed {
-            self.set_autostart(new_val);
+        if clear_cache_now {
+            if let Ok(empty) = clear_cache_on_disk() {
+                self.cache_index = empty;
+                self.history_thumbs.clear();
+                self.set_status(StatusLevel::Success, "Capture cache cleared.");
+            }
         }
-        self.show_help = open;
+        if let Some(val) = autostart_changed {
+            self.set_autostart(val);
+        }
+        self.show_settings = open;
     }
-}
-
-fn help_section(ui: &mut Ui, title: &str, body: &str) {
-    ui.label(RichText::new(title).size(13.5).strong().color(TEXT_PRIMARY));
-    ui.label(RichText::new(body).size(12.5).color(TEXT_SECONDARY));
 }
 
 fn default_pictures_dir() -> Option<PathBuf> {
@@ -2126,15 +3706,20 @@ impl eframe::App for RustyShotApp {
             self.hide_to_tray(ctx);
         }
 
-        // Adaptive polling interval to minimize idle CPU/battery usage.
-        let interval = if self.update_rx.is_some() {
-            Duration::from_millis(50)
-        } else if self.hidden_to_tray {
-            Duration::from_millis(200)
-        } else {
-            Duration::from_millis(120)
-        };
-        ctx.request_repaint_after(interval);
+        // Event-driven idle behavior:
+        // When hidden in tray, perform NO continuous egui repaints.
+        // IPC socket wakes the UI via request_repaint() immediately when triggered.
+        if self.overlay_active {
+            // Overlay redraws on pointer/key events only.
+        } else if let Some(toast) = &self.toast {
+            let rem = toast.expires_at.saturating_duration_since(Instant::now());
+            if !rem.is_zero() {
+                ctx.request_repaint_after(rem);
+            }
+        } else if !self.cache_index.entries.is_empty() && !self.hidden_to_tray {
+            let next_prune = CACHE_PRUNE_INTERVAL.saturating_sub(self.last_cache_prune.elapsed());
+            ctx.request_repaint_after(next_prune.max(Duration::from_secs(60)));
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -2148,14 +3733,48 @@ impl eframe::App for RustyShotApp {
         self.draw_preview_area(ui);
 
         let ctx = ui.ctx().clone();
+        self.draw_toast(&ctx);
+        self.draw_history_window(&ctx);
         self.draw_about_dialog(&ctx);
-        self.draw_help_dialog(&ctx);
+        self.draw_settings_help_dialog(&ctx);
     }
 }
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let action = match parse_cli_args(&args) {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
+
+    let startup_capture = match action {
+        CliAction::ShowVersion => {
+            println!("{APP_NAME} v{APP_VERSION}");
+            return Ok(());
+        }
+        CliAction::ShowHelp => {
+            print_cli_help();
+            return Ok(());
+        }
+        CliAction::Capture(mode) => {
+            if ipc::try_send(&IpcCommand::Capture(mode)) {
+                return Ok(());
+            }
+            Some(mode.unwrap_or_else(|| AppConfig::load().0.default_capture_mode))
+        }
+        CliAction::RunGui => {
+            if ipc::try_send(&IpcCommand::Show) {
+                return Ok(());
+            }
+            None
+        }
+    };
+
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(APP_NAME)
+        .with_title(format!("{APP_NAME} v{APP_VERSION}"))
         .with_inner_size(MAIN_WIN_SIZE)
         .with_min_inner_size(MAIN_WIN_MIN_SIZE)
         .with_app_id("rusty-shot");
@@ -2176,6 +3795,199 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         APP_NAME,
         options,
-        Box::new(|cc| Ok(Box::new(RustyShotApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(RustyShotApp::new(cc, startup_capture)))),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_version_help_and_capture_modes() {
+        assert_eq!(parse_cli_args(&[]).unwrap(), CliAction::RunGui);
+        assert_eq!(
+            parse_cli_args(&["--version".into()]).unwrap(),
+            CliAction::ShowVersion
+        );
+        assert_eq!(
+            parse_cli_args(&["-h".into()]).unwrap(),
+            CliAction::ShowHelp
+        );
+        assert_eq!(
+            parse_cli_args(&["--capture".into()]).unwrap(),
+            CliAction::Capture(None)
+        );
+        assert_eq!(
+            parse_cli_args(&["--capture-mode".into(), "region".into()]).unwrap(),
+            CliAction::Capture(Some(CaptureMode::Region))
+        );
+        assert_eq!(
+            parse_cli_args(&["--capture-mode=fullscreen".into()]).unwrap(),
+            CliAction::Capture(Some(CaptureMode::FullScreen))
+        );
+        assert_eq!(
+            parse_cli_args(&["--capture-mode".into(), "window".into()]).unwrap(),
+            CliAction::Capture(Some(CaptureMode::ActiveWindow))
+        );
+        assert!(parse_cli_args(&["--capture-mode".into(), "invalid".into()]).is_err());
+        assert!(parse_cli_args(&["--unknown".into()]).is_err());
+    }
+
+    #[test]
+    fn config_migration_strips_legacy_keys_and_sets_defaults() {
+        let legacy = json!({
+            "shortcut": "Ctrl+Alt+Z",
+            "experimental_binding": "F12",
+            "default_capture_mode": "fullscreen"
+        });
+        let (cfg, migrated) = migrate_config_value(&legacy);
+        assert!(migrated);
+        assert_eq!(cfg.slot_1, "PrtScr");
+        assert_eq!(cfg.slot_2, "Super+Shift+S");
+        assert_eq!(cfg.default_capture_mode, CaptureMode::FullScreen);
+        assert!(cfg.cache.enabled);
+    }
+
+    #[test]
+    fn config_migration_preserves_valid_user_overrides() {
+        let modern = json!({
+            "version": "2.1.9",
+            "shortcuts": {
+                "slot_1": "F9",
+                "slot_2": ""
+            },
+            "default_capture_mode": "window",
+            "cache": {
+                "enabled": false,
+                "retention_value": 15,
+                "retention_unit": "minutes",
+                "max_size_mb": 50,
+                "max_items": 20
+            }
+        });
+        let (cfg, migrated) = migrate_config_value(&modern);
+        assert!(!migrated);
+        assert_eq!(cfg.slot_1, "F9");
+        assert_eq!(cfg.slot_2, "");
+        assert_eq!(cfg.default_capture_mode, CaptureMode::ActiveWindow);
+        assert!(!cfg.cache.enabled);
+        assert_eq!(cfg.cache.retention_value, 15);
+        assert_eq!(cfg.cache.retention_unit, RetentionUnit::Minutes);
+        assert_eq!(cfg.cache.max_size_mb, 50);
+        assert_eq!(cfg.cache.max_items, 20);
+    }
+
+    #[test]
+    fn cache_ttl_expiration_minutes_hours_days() {
+        let now = 1_700_000_000u64;
+        let mut entries = vec![
+            CacheEntry {
+                id: 1,
+                timestamp_secs: now - 10 * 60, // 10 min ago
+                mode: "region".into(),
+                width: 100,
+                height: 100,
+                byte_size: 1000,
+                filename: "a.png".into(),
+            },
+            CacheEntry {
+                id: 2,
+                timestamp_secs: now - 2 * 3600, // 2 hr ago
+                mode: "fullscreen".into(),
+                width: 100,
+                height: 100,
+                byte_size: 1000,
+                filename: "b.png".into(),
+            },
+            CacheEntry {
+                id: 3,
+                timestamp_secs: now - 2 * 86400, // 2 days ago
+                mode: "window".into(),
+                width: 100,
+                height: 100,
+                byte_size: 1000,
+                filename: "c.png".into(),
+            },
+        ];
+
+        // 1 hour retention should drop 2h and 2d entries, keep 10m entry.
+        let removed = prune_cache_entries(&mut entries, now, 3600, u64::MAX, 100);
+        assert_eq!(removed.len(), 2);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, 1);
+
+        // Bounds check: retention < 5 min clamps up to 5 min; > 30 days clamps down to 30 days.
+        let mut cfg = CacheConfig {
+            retention_value: 1,
+            retention_unit: RetentionUnit::Minutes,
+            ..Default::default()
+        };
+        assert_eq!(cfg.clamped_retention_secs(), MIN_RETENTION_SECS);
+        cfg.retention_value = 90;
+        cfg.retention_unit = RetentionUnit::Days;
+        assert_eq!(cfg.clamped_retention_secs(), MAX_RETENTION_SECS);
+    }
+
+    #[test]
+    fn cache_size_cap_and_item_cap_evict_oldest_first() {
+        let now = 1_700_000_000u64;
+        let mut entries = vec![
+            CacheEntry {
+                id: 1,
+                timestamp_secs: now - 30,
+                mode: "region".into(),
+                width: 10,
+                height: 10,
+                byte_size: 400,
+                filename: "old.png".into(),
+            },
+            CacheEntry {
+                id: 2,
+                timestamp_secs: now - 20,
+                mode: "region".into(),
+                width: 10,
+                height: 10,
+                byte_size: 400,
+                filename: "mid.png".into(),
+            },
+            CacheEntry {
+                id: 3,
+                timestamp_secs: now - 10,
+                mode: "region".into(),
+                width: 10,
+                height: 10,
+                byte_size: 400,
+                filename: "new.png".into(),
+            },
+        ];
+
+        // Cap at 800 bytes => evicts "old.png", keeps "mid.png" and "new.png".
+        let removed = prune_cache_entries(&mut entries, now, 3600, 800, 50);
+        assert_eq!(removed, vec!["old.png"]);
+        assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), vec![2, 3]);
+
+        // Cap at 1 item => evicts "mid.png", keeps "new.png".
+        let removed2 = prune_cache_entries(&mut entries, now, 3600, 800, 1);
+        assert_eq!(removed2, vec!["mid.png"]);
+        assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[test]
+    fn hotkey_parsing_and_display_formatting() {
+        let (_, canon1) = parse_hotkey("PrintScreen").unwrap();
+        assert_eq!(canon1, "PrtScr");
+        assert_eq!(display_shortcut(&canon1), "PrtScr");
+
+        let (_, canon2) = parse_hotkey("win+shift+s").unwrap();
+        assert_eq!(canon2, "Super+Shift+S");
+        assert_eq!(display_shortcut(&canon2), "Win + Shift + S");
+
+        assert!(parse_hotkey("").is_err());
+        assert!(parse_hotkey("Shift+").is_err());
+    }
 }

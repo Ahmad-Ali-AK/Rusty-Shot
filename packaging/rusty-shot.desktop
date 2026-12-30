@@ -7,6 +7,19 @@ Exec=rusty-shot
 Icon=rusty-shot
 Terminal=false
 Categories=Utility;Graphics;Photography;
-Keywords=screenshot;snip;capture;screen;clipboard;
+Keywords=screenshot;snip;capture;screen;clipboard;history;
 StartupNotify=false
 StartupWMClass=rusty-shot
+Actions=CaptureRegion;CaptureFull;CaptureWindow;
+
+[Desktop Action CaptureRegion]
+Name=Region Snip
+Exec=rusty-shot --capture-mode region
+
+[Desktop Action CaptureFull]
+Name=Full Screen Capture
+Exec=rusty-shot --capture-mode fullscreen
+
+[Desktop Action CaptureWindow]
+Name=Active Window Capture
+Exec=rusty-shot --capture-mode window

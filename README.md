@@ -1,4 +1,4 @@
-# Rusty Shot `v2.3.7`
+# Rusty Shot `v2.4.1`
 
 A lightweight, Windows 10–styled screenshot tool written in Rust, inspired by **Windows Snip & Sketch**.
 
@@ -26,7 +26,7 @@ A lightweight, Windows 10–styled screenshot tool written in Rust, inspired by 
   - Tray menu: **New Capture**, **Show Rusty Shot**, **Capture History**, **Start on Login** toggle (`~/.config/autostart/rusty-shot.desktop`), and **Exit**.
   - Event-driven idle behavior: zero continuous repaints while hidden in the tray, and full-resolution buffers are released on hide.
 - **Dark Windows 10 UI & Dialogs**:
-  - **About**: Dynamic version (`v2.3.7`), `"Free Palestine"`, `"Made with Love"` + Pakistan flag (emoji or vector fallback), `"Ahmed"`, and clickable link to `https://github.com/Ahmad-Ali-AK/Rusty-Shot`.
+  - **About**: Dynamic version (`v2.4.1`), `"Free Palestine"`, `"Made with Love"` + Pakistan flag (emoji or vector fallback), `"Ahmed"`, and clickable link to `https://github.com/Ahmad-Ali-AK/Rusty-Shot`.
   - **Settings & Help**: Shortcut slot overrides, default capture mode, cache retention, autostart toggle, Wayland instructions, and a non-blocking GitHub Releases update checker.
 
 ## Building from Source (Linux `.deb` & `.AppImage`)
@@ -47,13 +47,13 @@ sudo apt-get install -y build-essential pkg-config \
 ```bash
 cargo install cargo-deb --locked
 cargo build --release --locked
-cargo deb --no-build --output target/debian/rusty-shot_2.3.7_amd64.deb
+cargo deb --no-build --output target/debian/rusty-shot_2.4.1_amd64.deb
 ```
 
 Install on Linux Mint / Ubuntu / Debian:
 
 ```bash
-sudo apt install ./target/debian/rusty-shot_2.3.7_amd64.deb
+sudo apt install ./target/debian/rusty-shot_2.4.1_amd64.deb
 ```
 
 ### Build Portable `.AppImage`
@@ -63,14 +63,14 @@ chmod +x scripts/build-appimage.sh
 ./scripts/build-appimage.sh
 ```
 
-Produces `dist/Rusty-Shot-2.3.7-x86_64.AppImage`.
+Produces `dist/Rusty-Shot-2.4.1-x86_64.AppImage`.
 
 ## Automated Releases
 
-Push a tag matching `v*` (e.g., `git tag v2.3.7 && git push origin v2.3.7`) or trigger `.github/workflows/release.yml` manually to build and publish:
+Push a tag matching `v*` (e.g., `git tag v2.4.1 && git push origin v2.4.1`) or trigger `.github/workflows/release.yml` manually to build and publish:
 
-- `rusty-shot_2.3.7_amd64.deb`
-- `Rusty-Shot-2.3.7-x86_64.AppImage`
+- `rusty-shot_2.4.1_amd64.deb`
+- `Rusty-Shot-2.4.1-x86_64.AppImage`
 - `SHA256SUMS.txt`
 
 ---

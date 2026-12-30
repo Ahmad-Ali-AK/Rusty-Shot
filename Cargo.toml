@@ -1,6 +1,6 @@
 [package]
 name = "rusty-shot"
-version = "0.1.0"
+version = "2.1.9"
 edition = "2021"
 authors = ["Ahmed <https://github.com/Ahmad-Ali-AK>"]
 description = "A lightweight, Windows 10-styled screenshot tool inspired by Snip & Sketch."
@@ -30,8 +30,9 @@ dirs = "6.0"
 
 [profile.release]
 opt-level = "s"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = true
 
 [package.metadata.deb]

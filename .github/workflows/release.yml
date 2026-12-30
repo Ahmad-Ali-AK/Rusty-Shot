@@ -37,6 +37,9 @@ jobs:
             libwayland-dev \
             libfontconfig1-dev \
             libasound2-dev \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libclang-dev \
             pkg-config \
             file \
             fuse

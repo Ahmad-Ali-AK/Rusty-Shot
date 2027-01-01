@@ -36,7 +36,7 @@
   - Built-in **History** window with lazy 240px thumbnails, **Copy**, **Save As**, **Open Folder**, and **Delete**.
 - **Dark Windows 10 UI & Dialogs**:
   - **About**: Dynamic version (`v2.7.6`), `"Free Palestine"`, `"Made with Love"` + Pakistan flag (emoji or vector fallback), `"Ahmed"`, and clickable link to `https://github.com/Ahmad-Ali-AK/Rusty-Shot`.
-  - **Settings & Help**: Shortcut slots, default capture mode, cache retention, autostart toggle (`~/.config/autostart/rusty-shot.desktop`), Wayland instructions, and a non-blocking GitHub Releases update checker.
+  - **Settings & Help**: Shortcut slot overrides, default capture mode, cache retention, autostart toggle (`~/.config/autostart/rusty-shot.desktop`), Wayland instructions, and a non-blocking GitHub Releases update checker.
 
 ## Building from Source (Linux `.deb` & `.AppImage`)
 

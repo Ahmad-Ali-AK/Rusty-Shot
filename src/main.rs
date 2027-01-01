@@ -7,10 +7,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arboard::{Clipboard, ImageData};
 use eframe::egui::{
-    self, Align, Align2, Color32, ColorImage, Context, CornerRadius, CursorIcon, FontData,
-    FontDefinitions, FontFamily, FontId, Frame as EguiFrame, Id, Key, Layout, Margin, Pos2, Rect,
-    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
-    ViewportCommand, Visuals,
+    self, Align, Align2, Color32, ColorImage, Context, CornerRadius, CursorIcon, FontId,
+    Frame as EguiFrame, Id, Key, Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
+    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand, Visuals,
 };
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -26,9 +25,9 @@ const GITHUB_REPO_URL: &str = "https://github.com/Ahmad-Ali-AK/Rusty-Shot";
 const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/Ahmad-Ali-AK/Rusty-Shot/releases/latest";
 
-// Strictly two cross-distro global shortcut slots (avoiding Ctrl+Shift+S and OS PrtScr grabs):
+// Strictly two global shortcut slots:
 const DEFAULT_SLOT_1: &str = "Alt+Shift+S";
-const DEFAULT_SLOT_2: &str = "Ctrl+Alt+A";
+const DEFAULT_SLOT_2: &str = "PrtScr";
 
 // Cache bounds and defaults
 const MIN_RETENTION_SECS: u64 = 5 * 60; // 5 minutes
@@ -136,7 +135,7 @@ fn print_cli_help() {
          \t-V, --version                      Print version information and exit\n\
          \t-h, --help                         Print this help message and exit\n\n\
          WAYLAND SHORTCUT TIP:\n\
-         \tBind Alt+Shift+S or Ctrl+Alt+A in System Settings -> Keyboard -> Custom Shortcuts\n\
+         \tBind Alt+Shift+S or PrtScr in System Settings -> Keyboard -> Custom Shortcuts\n\
          \tto run: rusty-shot --capture"
     );
 }
@@ -704,7 +703,7 @@ fn classify_hotkey_error(err: &str) -> SlotStatus {
     }
 }
 
-/// Strictly allows ONLY the two cross-distro shortcuts: `Alt+Shift+S` and `Ctrl+Alt+A`.
+/// Strictly allows ONLY the two supported shortcuts: `Alt+Shift+S` and `PrtScr`.
 /// All other shortcuts are rejected.
 fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
     let trimmed = spec.trim();
@@ -721,24 +720,23 @@ fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
             continue;
         }
         match token.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => mods |= Modifiers::CONTROL,
             "alt" => mods |= Modifiers::ALT,
             "shift" => mods |= Modifiers::SHIFT,
             "s" => {
                 if main_key.is_some() {
-                    return Err("Only Alt + Shift + S and Ctrl + Alt + A are supported.".to_owned());
+                    return Err("Only Alt + Shift + S and PrtScr are supported.".to_owned());
                 }
                 main_key = Some("S");
             }
-            "a" => {
+            "prtscr" | "printscreen" | "prtsc" | "prtscn" | "print" | "snapshot" => {
                 if main_key.is_some() {
-                    return Err("Only Alt + Shift + S and Ctrl + Alt + A are supported.".to_owned());
+                    return Err("Only Alt + Shift + S and PrtScr are supported.".to_owned());
                 }
-                main_key = Some("A");
+                main_key = Some("PrtScr");
             }
             other => {
                 return Err(format!(
-                    "Unsupported key '{other}'. Only Alt + Shift + S and Ctrl + Alt + A are supported."
+                    "Unsupported key '{other}'. Only Alt + Shift + S and PrtScr are supported."
                 ));
             }
         }
@@ -749,11 +747,10 @@ fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
             HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyS),
             DEFAULT_SLOT_1.to_owned(),
         )),
-        (m, Some("A")) if m == (Modifiers::CONTROL | Modifiers::ALT) => Ok((
-            HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyA),
-            DEFAULT_SLOT_2.to_owned(),
-        )),
-        _ => Err("Only Alt + Shift + S and Ctrl + Alt + A are supported.".to_owned()),
+        (m, Some("PrtScr")) if m.is_empty() => {
+            Ok((HotKey::new(None, Code::PrintScreen), DEFAULT_SLOT_2.to_owned()))
+        }
+        _ => Err("Only Alt + Shift + S and PrtScr are supported.".to_owned()),
     }
 }
 
@@ -762,7 +759,7 @@ fn display_shortcut(spec: &str) -> String {
     match spec.trim() {
         "" => "Disabled".to_owned(),
         DEFAULT_SLOT_1 => "Alt + Shift + S".to_owned(),
-        DEFAULT_SLOT_2 => "Ctrl + Alt + A".to_owned(),
+        DEFAULT_SLOT_2 => "PrtScr".to_owned(),
         _ => "Disabled".to_owned(),
     }
 }
@@ -1214,12 +1211,192 @@ mod autostart {
 }
 
 // ---------------------------------------------------------------------------
-// Fonts, Theme & UI Widgets
+// Theme & UI Widgets
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct FontInfo {
-    emoji_font: Option<String>,
+/// Linux system-level shortcut integration: binds enabled Rusty Shot shortcuts
+/// directly in the desktop environment (Cinnamon/Linux Mint, GNOME, MATE) and
+/// clears the conflicting OS screenshot binding for PrintScreen so Rusty Shot
+/// overrides every other app unless disabled in Settings.
+#[cfg(target_os = "linux")]
+mod system_shortcuts {
+    use std::process::Command;
+
+    fn run_gsettings(args: &[&str]) -> bool {
+        Command::new("gsettings")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn current_desktop_lower() -> String {
+        std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    }
+
+    fn gsettings_binding(spec: &str) -> Option<&'static str> {
+        match spec {
+            "Alt+Shift+S" => Some("<Alt><Shift>s"),
+            "PrtScr" => Some("Print"),
+            _ => None,
+        }
+    }
+
+    fn custom_key_path(slot_idx: usize) -> (&'static str, String, String) {
+        let desktop = current_desktop_lower();
+        if desktop.contains("cinnamon") || desktop.contains("mint") {
+            let list_schema = "org.cinnamon.desktop.keybindings";
+            let id = format!("rusty-shot-slot{}", slot_idx + 1);
+            let rel_path = format!(
+                "org.cinnamon.desktop.keybindings.custom-keybinding:/org/cinnamon/desktop/keybindings/custom-keybindings/{id}/"
+            );
+            (list_schema, id, rel_path)
+        } else {
+            let list_schema = "org.gnome.settings-daemon.plugins.media-keys";
+            let id = format!("rusty-shot-slot{}", slot_idx + 1);
+            let rel_path = format!(
+                "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/{id}/"
+            );
+            (list_schema, id, rel_path)
+        }
+    }
+
+    fn exe_command() -> String {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "rusty-shot".to_owned());
+        if exe.contains(' ') {
+            format!("\"{exe}\" --capture")
+        } else {
+            format!("{exe} --capture")
+        }
+    }
+
+    /// Reads the gsettings array output and returns a modified array string with `item` added or removed.
+    fn update_custom_list(schema: &str, key: &str, item: &str, add: bool) -> bool {
+        let Ok(out) = Command::new("gsettings").args(["get", schema, key]).output() else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let mut items: Vec<String> = raw
+            .trim()
+            .trim_start_matches("@as ")
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .map(|s| s.trim().trim_matches('\'').to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if add {
+            if !items.iter().any(|x| x == item) {
+                items.push(item.to_owned());
+            }
+        } else {
+            items.retain(|x| x != item);
+        }
+
+        let formatted = if items.is_empty() {
+            "@as []".to_owned()
+        } else {
+            let inner = items
+                .iter()
+                .map(|s| format!("'{s}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("[{inner}]")
+        };
+        run_gsettings(&["set", schema, key, &formatted])
+    }
+
+    pub fn sync_slot(slot_idx: usize, spec: &str, enabled: bool) -> bool {
+        let desktop = current_desktop_lower();
+        let (list_schema, id, rel_path) = custom_key_path(slot_idx);
+        let is_cinnamon = desktop.contains("cinnamon") || desktop.contains("mint");
+
+        let list_entry = if is_cinnamon {
+            id.clone()
+        } else {
+            format!("/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/{id}/")
+        };
+        let list_key = if is_cinnamon {
+            "custom-list"
+        } else {
+            "custom-keybindings"
+        };
+
+        if enabled {
+            let Some(binding) = gsettings_binding(spec) else {
+                return false;
+            };
+            // Clear conflicting OS PrintScreen screenshot binding so Rusty Shot takes priority.
+            if spec == "PrtScr" {
+                if is_cinnamon {
+                    let _ = run_gsettings(&[
+                        "set",
+                        "org.cinnamon.desktop.keybindings.media-keys",
+                        "screenshot",
+                        "[]",
+                    ]);
+                } else {
+                    let _ = run_gsettings(&[
+                        "set",
+                        "org.gnome.shell.keybindings",
+                        "show-screenshot-ui",
+                        "[]",
+                    ]);
+                }
+            }
+            let cmd = exe_command();
+            let name = format!("Rusty Shot (Slot {})", slot_idx + 1);
+            let bind_val = format!("['{binding}']");
+            let ok_list = update_custom_list(list_schema, list_key, &list_entry, true);
+            let ok_name = run_gsettings(&["set", &rel_path, "name", &name]);
+            let ok_cmd = run_gsettings(&["set", &rel_path, "command", &cmd]);
+            let ok_bind = run_gsettings(&["set", &rel_path, "binding", &bind_val]);
+            ok_list && ok_name && ok_cmd && ok_bind
+        } else {
+            let _ = update_custom_list(list_schema, list_key, &list_entry, false);
+            let _ = run_gsettings(&["set", &rel_path, "binding", "[]"]);
+            if slot_idx == 1 && is_cinnamon {
+                let _ = run_gsettings(&[
+                    "reset",
+                    "org.cinnamon.desktop.keybindings.media-keys",
+                    "screenshot",
+                ]);
+            }
+            true
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod system_shortcuts {
+    pub fn sync_slot(_slot_idx: usize, _spec: &str, _enabled: bool) -> bool {
+        false
+    }
+}
+
+fn send_desktop_notification(title: &str, body: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .args(["-a", "Rusty Shot", "-t", "2500", title, body])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (title, body);
+    }
 }
 
 fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
@@ -1227,61 +1404,6 @@ fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     Some((rgba.into_raw(), w, h))
-}
-
-fn configure_fonts(ctx: &Context) -> FontInfo {
-    let mut fonts = FontDefinitions::default();
-
-    #[cfg(windows)]
-    let emoji_candidates: &[(&str, &str)] = &[
-        ("SegoeUIEmoji", r"C:\Windows\Fonts\seguiemj.ttf"),
-        ("SegoeUISymbolEmoji", r"C:\Windows\Fonts\seguisym.ttf"),
-    ];
-
-    #[cfg(target_os = "linux")]
-    let emoji_candidates: &[(&str, &str)] = &[
-        (
-            "NotoColorEmoji",
-            "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
-        ),
-        (
-            "NotoEmoji",
-            "/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf",
-        ),
-        (
-            "Symbola",
-            "/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf",
-        ),
-    ];
-
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let emoji_candidates: &[(&str, &str)] = &[];
-
-    let mut loaded_emoji = None;
-    for (name, path) in emoji_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert((*name).to_owned(), FontData::from_owned(bytes).into());
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .push((*name).to_owned());
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .push((*name).to_owned());
-            loaded_emoji = Some((*name).to_owned());
-            break;
-        }
-    }
-
-    ctx.set_fonts(fonts);
-    FontInfo {
-        emoji_font: loaded_emoji,
-    }
 }
 
 fn apply_win10_dark_theme(ctx: &Context) {
@@ -1403,7 +1525,53 @@ fn toolbar_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
     }
 }
 
-/// Renders a crisp vector Pakistan flag fallback so it looks great even without color emoji fonts.
+/// Renders a crisp vector Palestine flag using egui Painter.
+fn draw_palestine_flag(ui: &mut Ui, width: f32) {
+    let height = width * 2.0 / 3.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let p = ui.painter();
+    let stripe_h = height / 3.0;
+    let black = Color32::from_rgb(0x11, 0x11, 0x11);
+    let white = Color32::WHITE;
+    let green = Color32::from_rgb(0x00, 0x7A, 0x3D);
+    let red = Color32::from_rgb(0xCE, 0x11, 0x26);
+
+    p.rect_filled(
+        Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + stripe_h)),
+        CornerRadius::ZERO,
+        black,
+    );
+    p.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(rect.min.x, rect.min.y + stripe_h),
+            Pos2::new(rect.max.x, rect.min.y + stripe_h * 2.0),
+        ),
+        CornerRadius::ZERO,
+        white,
+    );
+    p.rect_filled(
+        Rect::from_min_max(Pos2::new(rect.min.x, rect.min.y + stripe_h * 2.0), rect.max),
+        CornerRadius::ZERO,
+        green,
+    );
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            rect.left_top(),
+            rect.left_bottom(),
+            Pos2::new(rect.min.x + width * 0.42, rect.center().y),
+        ],
+        red,
+        Stroke::NONE,
+    ));
+    p.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(0.5, BORDER_COLOR),
+        StrokeKind::Outside,
+    );
+}
+
+/// Renders a crisp vector Pakistan flag so it looks great everywhere without emoji font dependencies.
 fn draw_pakistan_flag(ui: &mut Ui, width: f32) {
     let height = width * 2.0 / 3.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
@@ -1472,9 +1640,9 @@ fn setup_tray(autostart_checked: bool, tooltip: &str) -> Result<TrayBundle, Stri
     let sep = PredefinedMenuItem::separator();
     let exit_item = MenuItem::new("Exit", true, None);
 
-    menu.append(&new_capture)
-        .map_err(|e| format!("Tray menu error: {e}"))?;
     menu.append(&show_item)
+        .map_err(|e| format!("Tray menu error: {e}"))?;
+    menu.append(&new_capture)
         .map_err(|e| format!("Tray menu error: {e}"))?;
     menu.append(&history_item)
         .map_err(|e| format!("Tray menu error: {e}"))?;
@@ -1495,6 +1663,7 @@ fn setup_tray(autostart_checked: bool, tooltip: &str) -> Result<TrayBundle, Stri
         .with_icon(icon)
         .with_tooltip(tooltip)
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .build()
         .map_err(|e| format!("Failed to create tray icon: {e}"))?;
 
@@ -1684,6 +1853,7 @@ struct PendingCapture {
     mode: CaptureMode,
     execute_at: Instant,
     restore_on_cancel: bool,
+    silent: bool,
 }
 
 enum UpdateState {
@@ -1761,16 +1931,14 @@ struct RustyShotApp {
     update_state: UpdateState,
     update_rx: Option<Receiver<UpdateMessage>>,
 
-    // Status bar & diagnostics
+    // Status bar
     status_text: String,
     status_level: StatusLevel,
-    font_info: FontInfo,
 }
 
 impl RustyShotApp {
     fn new(cc: &eframe::CreationContext<'_>, startup_capture: Option<CaptureMode>) -> Self {
         apply_win10_dark_theme(&cc.egui_ctx);
-        let font_info = configure_fonts(&cc.egui_ctx);
 
         let (config, migrated) = AppConfig::load();
         let autostart_enabled = autostart::is_enabled();
@@ -1868,7 +2036,6 @@ impl RustyShotApp {
             update_rx: None,
             status_text: String::new(),
             status_level: StatusLevel::Info,
-            font_info,
         };
 
         app.register_slot(0, false);
@@ -1878,7 +2045,7 @@ impl RustyShotApp {
         if migrated {
             app.set_status(
                 StatusLevel::Info,
-                format!("Config migrated to v{APP_VERSION} — using Alt + Shift + S & Ctrl + Alt + A."),
+                format!("Config migrated to v{APP_VERSION} — using Alt + Shift + S & PrtScr."),
             );
         } else {
             app.refresh_idle_status();
@@ -1974,6 +2141,8 @@ impl RustyShotApp {
 
         let raw_spec = self.slots[idx].spec.trim().to_owned();
         if raw_spec.is_empty() {
+            let prev_default = self.slots[idx].default_spec;
+            system_shortcuts::sync_slot(idx, prev_default, false);
             self.slots[idx].spec.clear();
             self.slots[idx].status = SlotStatus::Disabled;
             if save_to_disk {
@@ -1993,13 +2162,20 @@ impl RustyShotApp {
 
         self.slots[idx].spec = canonical.clone();
 
+        // Embed shortcut at the OS/desktop-environment level so it overrides system screenshot tools.
+        let sys_ok = system_shortcuts::sync_slot(idx, &canonical, true);
+
         let Some(manager) = self.hotkey_manager.as_ref() else {
-            let reason = if is_wayland_session() {
-                "Wayland session does not expose global X11 hotkey grabs. Use 'rusty-shot --capture' in System Settings."
+            if sys_ok {
+                self.slots[idx].status = SlotStatus::Active;
             } else {
-                "Global hotkey backend unavailable in this session."
-            };
-            self.slots[idx].status = SlotStatus::Unavailable(reason.to_owned());
+                let reason = if is_wayland_session() {
+                    "Wayland session does not expose global X11 hotkey grabs. Use 'rusty-shot --capture' in System Settings."
+                } else {
+                    "Global hotkey backend unavailable in this session."
+                };
+                self.slots[idx].status = SlotStatus::Unavailable(reason.to_owned());
+            }
             if save_to_disk {
                 self.persist_config();
                 self.update_tray_tooltip();
@@ -2025,20 +2201,26 @@ impl RustyShotApp {
                 }
             }
             Err(e) => {
-                let err_str = e.to_string();
-                let status = classify_hotkey_error(&err_str);
-                self.slots[idx].status = status;
+                if sys_ok {
+                    // System shortcut is embedded (e.g., Cinnamon/GNOME gsettings bound Print -> rusty-shot --capture).
+                    self.slots[idx].status = SlotStatus::Active;
+                } else {
+                    let err_str = e.to_string();
+                    self.slots[idx].status = classify_hotkey_error(&err_str);
+                    if save_to_disk {
+                        self.set_status(
+                            StatusLevel::Error,
+                            format!(
+                                "Slot {} ({}) failed: {err_str}",
+                                idx + 1,
+                                display_shortcut(&canonical)
+                            ),
+                        );
+                    }
+                }
                 if save_to_disk {
                     self.persist_config();
                     self.update_tray_tooltip();
-                    self.set_status(
-                        StatusLevel::Error,
-                        format!(
-                            "Slot {} ({}) failed: {err_str}",
-                            idx + 1,
-                            display_shortcut(&canonical)
-                        ),
-                    );
                 }
             }
         }
@@ -2144,6 +2326,7 @@ impl RustyShotApp {
         if self.overlay_active || self.pending_capture.is_some() {
             return;
         }
+        let silent = from_hotkey;
         let restore_on_cancel = !from_hotkey || !self.hidden_to_tray;
         if !self.hidden_to_tray {
             self.hidden_to_tray = true;
@@ -2159,6 +2342,7 @@ impl RustyShotApp {
             mode,
             execute_at: Instant::now() + delay,
             restore_on_cancel,
+            silent,
         });
         ctx.request_repaint_after(delay);
     }
@@ -2166,19 +2350,33 @@ impl RustyShotApp {
     fn execute_pending_capture(&mut self, ctx: &Context, pending: PendingCapture) {
         match pending.mode {
             CaptureMode::FullScreen => match capture_primary_screen() {
-                Ok(captured) => self.finalize_capture(ctx, captured, CaptureMode::FullScreen, None),
+                Ok(captured) => {
+                    self.finalize_capture(ctx, captured, CaptureMode::FullScreen, None, pending.silent)
+                }
                 Err(e) => {
-                    self.set_status(StatusLevel::Error, e);
-                    self.show_main_window(ctx);
+                    self.set_status(StatusLevel::Error, &e);
+                    if pending.silent {
+                        send_desktop_notification(APP_NAME, &format!("Capture failed: {e}"));
+                    } else {
+                        self.show_main_window(ctx);
+                    }
                 }
             },
             CaptureMode::ActiveWindow => match capture_active_window_or_fallback() {
-                Ok((captured, note)) => {
-                    self.finalize_capture(ctx, captured, CaptureMode::ActiveWindow, note)
-                }
+                Ok((captured, note)) => self.finalize_capture(
+                    ctx,
+                    captured,
+                    CaptureMode::ActiveWindow,
+                    note,
+                    pending.silent,
+                ),
                 Err(e) => {
-                    self.set_status(StatusLevel::Error, e);
-                    self.show_main_window(ctx);
+                    self.set_status(StatusLevel::Error, &e);
+                    if pending.silent {
+                        send_desktop_notification(APP_NAME, &format!("Capture failed: {e}"));
+                    } else {
+                        self.show_main_window(ctx);
+                    }
                 }
             },
             CaptureMode::Region => match capture_primary_screen() {
@@ -2205,8 +2403,12 @@ impl RustyShotApp {
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 Err(e) => {
-                    self.set_status(StatusLevel::Error, e);
-                    self.show_main_window(ctx);
+                    self.set_status(StatusLevel::Error, &e);
+                    if pending.silent {
+                        send_desktop_notification(APP_NAME, &format!("Capture failed: {e}"));
+                    } else {
+                        self.show_main_window(ctx);
+                    }
                 }
             },
         }
@@ -2218,25 +2420,31 @@ impl RustyShotApp {
         img: CapturedImage,
         mode: CaptureMode,
         fallback_note: Option<String>,
+        silent: bool,
     ) {
         let w = img.width;
         let h = img.height;
-        let tex = ctx.load_texture("preview", img.to_color_image(), TextureOptions::LINEAR);
 
         match self.copy_to_clipboard(&img) {
             Ok(()) => {
-                let msg = if let Some(note) = fallback_note {
-                    format!("Copied to clipboard ({w} × {h} px). {note}")
+                let msg = if let Some(note) = &fallback_note {
+                    format!("Screenshot taken & copied to clipboard ({w} × {h} px). {note}")
                 } else {
-                    format!("Copied to clipboard ({w} × {h} px)")
+                    format!("Screenshot taken & copied to clipboard ({w} × {h} px)")
                 };
                 self.set_status(StatusLevel::Success, &msg);
-                self.show_toast(ctx, StatusLevel::Success, "Copied to clipboard");
+                send_desktop_notification(APP_NAME, "Screenshot taken — copied to clipboard");
+                if !silent {
+                    self.show_toast(ctx, StatusLevel::Success, "Screenshot taken — copied to clipboard");
+                }
             }
             Err(e) => {
                 let msg = format!("Captured {w} × {h} px, clipboard failed: {e}");
                 self.set_status(StatusLevel::Error, &msg);
-                self.show_toast(ctx, StatusLevel::Error, "Clipboard copy failed");
+                send_desktop_notification(APP_NAME, &msg);
+                if !silent {
+                    self.show_toast(ctx, StatusLevel::Error, "Clipboard copy failed");
+                }
             }
         }
 
@@ -2263,9 +2471,15 @@ impl RustyShotApp {
             });
         }
 
-        self.current_capture = Some(img);
-        self.preview_texture = Some(tex);
-        self.show_main_window(ctx);
+        if silent {
+            // Do NOT pop up the main window when triggered via shortcut; keep hidden in tray.
+            self.hide_to_tray(ctx);
+        } else {
+            let tex = ctx.load_texture("preview", img.to_color_image(), TextureOptions::LINEAR);
+            self.current_capture = Some(img);
+            self.preview_texture = Some(tex);
+            self.show_main_window(ctx);
+        }
     }
 
     fn cancel_overlay(&mut self, ctx: &Context) {
@@ -2341,17 +2555,21 @@ impl RustyShotApp {
             self.show_main_window(ctx);
         }
 
-        // Tray icon left-click
+        // Tray icon left-click or double-click opens the main window
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                if !self.overlay_active {
-                    self.show_main_window(ctx);
+            let open_requested = matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
                 }
+            );
+            if open_requested && !self.overlay_active {
+                self.show_main_window(ctx);
             }
         }
 
@@ -2603,12 +2821,13 @@ impl RustyShotApp {
                         .as_ref()
                         .and_then(|c| c.crop(px_x, px_y, px_w, px_h))
                     {
+                        let silent = !self.overlay_restore_on_cancel;
                         self.overlay_active = false;
                         self.overlay_capture = None;
                         self.overlay_texture = None;
                         self.drag_start = None;
                         self.drag_current = None;
-                        self.finalize_capture(&ctx, cropped, CaptureMode::Region, None);
+                        self.finalize_capture(&ctx, cropped, CaptureMode::Region, None, silent);
                         return;
                     }
                 }
@@ -3095,48 +3314,44 @@ impl RustyShotApp {
                     ui.add_space(10.0);
 
                     ui.label(
-                        RichText::new("Free Palestine")
+                        RichText::new("Say No to Genocide")
                             .size(15.0)
                             .strong()
-                            .color(STATUS_OK),
+                            .color(STATUS_ERR),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
+
                     ui.horizontal(|ui| {
-                        ui.add_space(112.0);
+                        let row_w = 136.0;
+                        ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
                         ui.label(
-                            RichText::new("Made with Love")
+                            RichText::new("Free Palestine")
+                                .size(15.0)
+                                .strong()
+                                .color(STATUS_OK),
+                        );
+                        draw_palestine_flag(ui, 24.0);
+                    });
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        let row_w = 240.0;
+                        ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
+                        ui.label(
+                            RichText::new("Made with Love from Pakistan")
                                 .size(14.0)
                                 .color(TEXT_PRIMARY),
                         );
-                        if self.font_info.emoji_font.is_some() {
-                            ui.label(
-                                RichText::new("\u{1F1F5}\u{1F1F0}")
-                                    .size(14.0)
-                                    .color(TEXT_PRIMARY),
-                            );
-                        } else {
-                            draw_pakistan_flag(ui, 24.0);
-                        }
+                        draw_pakistan_flag(ui, 24.0);
                     });
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Ahmed").size(16.0).color(TEXT_PRIMARY));
+                    ui.add_space(6.0);
+
+                    ui.label(RichText::new("Ahmed").size(15.0).color(TEXT_SECONDARY));
                     ui.add_space(12.0);
 
                     ui.hyperlink_to(
                         RichText::new(GITHUB_REPO_URL).size(12.5).color(STATUS_INFO),
                         GITHUB_REPO_URL,
-                    );
-
-                    ui.add_space(10.0);
-                    let emoji_status = self
-                        .font_info
-                        .emoji_font
-                        .as_deref()
-                        .unwrap_or("vector fallback");
-                    ui.label(
-                        RichText::new(format!("Flag font: {emoji_status}"))
-                            .size(10.5)
-                            .color(TEXT_MUTED),
                     );
                 });
                 ui.add_space(6.0);
@@ -3394,8 +3609,8 @@ impl RustyShotApp {
                     ui.label(RichText::new("Help").size(14.0).strong().color(TEXT_PRIMARY));
                     ui.label(
                         RichText::new(
-                            "• Supported shortcuts: ONLY Alt + Shift + S and Ctrl + Alt + A. You can enable/disable either slot or click Force Re-register above.\n\
-                             • Wayland / unsupported compositors: Bind Alt + Shift + S or Ctrl + Alt + A in System Settings → Keyboard → Custom Shortcuts to run:\n\
+                            "• Supported shortcuts: ONLY Alt + Shift + S and PrtScr. Enabled shortcuts are embedded into the desktop environment to override system screenshot tools and other apps.\n\
+                             • Wayland / unsupported compositors: Bind Alt + Shift + S or PrtScr in System Settings → Keyboard → Custom Shortcuts to run:\n\
                              \t  rusty-shot --capture\n\
                              \t(or rusty-shot --capture-mode region|fullscreen|window). It signals the running tray instance instantly with zero duplicate processes.\n\
                              • Cache Retention: Screenshots are stored in your OS cache folder (separate from config) and pruned automatically when older than your retention window or over the MB/item cap.",
@@ -3674,7 +3889,7 @@ mod tests {
         let (cfg, migrated) = migrate_config_value(&legacy);
         assert!(migrated);
         assert_eq!(cfg.slot_1, "Alt+Shift+S");
-        assert_eq!(cfg.slot_2, "Ctrl+Alt+A");
+        assert_eq!(cfg.slot_2, "PrtScr");
         assert_eq!(cfg.default_capture_mode, CaptureMode::FullScreen);
         assert!(cfg.cache.enabled);
     }
@@ -3698,7 +3913,7 @@ mod tests {
         });
         let (cfg, migrated) = migrate_config_value(&legacy);
         assert!(migrated);
-        // Any shortcut other than Alt+Shift+S / Ctrl+Alt+A is stripped back to default.
+        // Any shortcut other than Alt+Shift+S / PrtScr is stripped back to default.
         assert_eq!(cfg.slot_1, "Alt+Shift+S");
         assert_eq!(cfg.slot_2, "");
         assert_eq!(cfg.default_capture_mode, CaptureMode::ActiveWindow);
@@ -3810,12 +4025,12 @@ mod tests {
         assert_eq!(canon1, "Alt+Shift+S");
         assert_eq!(display_shortcut(&canon1), "Alt + Shift + S");
 
-        let (_, canon2) = parse_hotkey("ctrl+alt+a").unwrap();
-        assert_eq!(canon2, "Ctrl+Alt+A");
-        assert_eq!(display_shortcut(&canon2), "Ctrl + Alt + A");
+        let (_, canon2) = parse_hotkey("PrintScreen").unwrap();
+        assert_eq!(canon2, "PrtScr");
+        assert_eq!(display_shortcut(&canon2), "PrtScr");
 
-        // All other shortcuts (including legacy PrtScr, Ctrl+Shift+S, Win+Shift+S) are rejected.
-        assert!(parse_hotkey("PrintScreen").is_err());
+        // All other shortcuts (including Ctrl+Alt+A, Ctrl+Shift+S, Win+Shift+S) are rejected.
+        assert!(parse_hotkey("Ctrl+Alt+A").is_err());
         assert!(parse_hotkey("Ctrl+Shift+S").is_err());
         assert!(parse_hotkey("Super+Shift+S").is_err());
         assert!(parse_hotkey("win+shift+s").is_err());

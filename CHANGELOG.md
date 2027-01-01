@@ -5,6 +5,10 @@ All notable changes to **Rusty Shot** are documented in this file.
 ## [2.7.6] - 2027-01-01
 
 ### Fixed
+- **System tray icon click-to-open**: Reordered `"Show Rusty Shot"` to the top of the tray menu, set `with_menu_on_left_click(false)`, and handled both left single-click and double-click `TrayIconEvent`s.
+- **Silent shortcut captures (no window pop-up)**: Captures triggered by global shortcuts or `--capture` now copy straight to the clipboard according to the selected mode (Region Snip, Full Screen, or Active Window) and show a brief desktop confirmation notification (`notify-send`) without popping up the main window.
+- **Replaced `Ctrl + Alt + A` with `PrtScr` & system override**: Strictly two shortcuts now (`Alt + Shift + S` and `PrtScr`). Added Linux `system_shortcuts` integration (`gsettings`) to embed enabled bindings into Cinnamon/Linux Mint, GNOME, and MATE and override the default OS `PrintScreen` screenshot binding unless disabled in Settings.
+- **About dialog**: Added `"Say No to Genocide"`, `"Free Palestine"` with a vector Palestine flag, `"Made with Love from Pakistan"` with a vector Pakistan flag, `"Ahmed"`, and the GitHub repo link. Removed the `"Flag font"` footer and emoji font loader.
 - **App only opened once / dead after close**: Added `"OK\n"` ACK verification to the single-instance Unix socket IPC handshake (stale or unresponsive sockets are automatically removed so clicking the app icon in Applications always opens Rusty Shot) and moved `ipc::cleanup()` to after `eframe::run_native` returns.
 - **No screenshots after closing to tray**: Spawned zero-CPU blocking forwarder threads for `GlobalHotKeyEvent`, `TrayIconEvent`, and `MenuEvent` to immediately wake the UI, and kept a lightweight `100ms` hidden-state timer so Linux GTK tray events remain responsive while hidden in the tray.
 - **Cross-distro shortcuts**: Replaced `Ctrl + Shift + S` (which conflicted with Save As / Linux Mint) and OS-grabbed `PrtScr` with **`Alt + Shift + S`** and **`Ctrl + Alt + A`**, which work reliably across GNOME, Cinnamon, KDE, XFCE, and MATE. Existing configs migrate automatically.

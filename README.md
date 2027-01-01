@@ -12,11 +12,11 @@
 
 ## Features
 
-- **Cross-Distro Global Shortcuts** (strictly 2 slots, designed to avoid Linux DE & app conflicts):
+- **System-Embedded Global Shortcuts** (strictly 2 slots, overrides system screenshot tools):
   - **Slot 1**: `Alt + Shift + S` (`Alt+Shift+S`)
-  - **Slot 2**: `Ctrl + Alt + A` (`Ctrl+Alt+A`)
-  - Replaces `Ctrl + Shift + S` (Save As conflict) and OS-grabbed `PrtScr`. Older configs are migrated automatically.
-  - Per-slot status (`Active`, `Conflict`, `Unavailable`, `Disabled`) with real OS error messages, **Enable / Disable**, and **Force Re-register**.
+  - **Slot 2**: `PrtScr` (`PrintScreen`)
+  - Replaces `Ctrl + Alt + A` and automatically registers in Linux desktop environments (Cinnamon/Linux Mint, GNOME, MATE) via `gsettings`, clearing the conflicting default `PrintScreen` screenshot binding unless disabled in Settings.
+  - Per-slot status (`Active`, `Conflict`, `Unavailable`, `Disabled`) with **Enable / Disable** and **Force Re-register**.
 - **Reliable Background Tray & Re-Open**:
   - Closing or minimizing hides Rusty Shot to the system tray while keeping GTK tray events, global hotkeys, and IPC triggers alive.
   - Clicking the app icon in Applications always reopens the running tray instance using an ACK-verified single-instance Unix socket handshake (stale sockets are automatically cleaned up).
@@ -24,9 +24,9 @@
   - `rusty-shot --capture` — triggers the running tray instance using your default capture mode.
   - `rusty-shot --capture-mode region|fullscreen|window` — triggers a specific mode.
   - `rusty-shot --version` / `rusty-shot --help`
-  - Bind `Alt + Shift + S` or `Ctrl + Alt + A` in **System Settings → Keyboard → Custom Shortcuts** to `rusty-shot --capture` when your compositor blocks X11 grabs.
-- **Instant Automatic Clipboard Copy**:
-  - Every capture is copied to the OS clipboard automatically with no manual click needed, showing a lightweight `"Copied to clipboard"` toast confirmation.
+  - Bind `Alt + Shift + S` or `PrtScr` in **System Settings → Keyboard → Custom Shortcuts** to `rusty-shot --capture` when your compositor blocks X11 grabs.
+- **Instant Silent Auto-Copy (No Pop-up on Shortcut)**:
+  - Shortcuts take a screenshot using your selected **Default Capture Mode** (Region Snip, Full Screen, or Active Window), copy it immediately to the OS clipboard, and show a brief confirmation notification (`"Screenshot taken — copied to clipboard"`) without popping up the main window.
   - Uses `arboard` with persistent selection ownership on X11 plus automatic Linux CLI fallback (`wl-copy` on Wayland / `xclip` on X11).
 - **Configurable Capture Modes**:
   - **Region Snip**, **Full Screen**, or **Active Window** (falls back gracefully to Full Screen if window metadata is unavailable).
@@ -35,7 +35,7 @@
   - Toggle caching on/off, set retention from **5 minutes to 30 days** (`Minutes` / `Hours` / `Days` + presets), cap total disk size (default `100 MB`) and max items (default `50`), and clear with one click.
   - Built-in **History** window with lazy 240px thumbnails, **Copy**, **Save As**, **Open Folder**, and **Delete**.
 - **Dark Windows 10 UI & Dialogs**:
-  - **About**: Dynamic version (`v2.7.6`), `"Free Palestine"`, `"Made with Love"` + Pakistan flag (emoji or vector fallback), `"Ahmed"`, and clickable link to `https://github.com/Ahmad-Ali-AK/Rusty-Shot`.
+  - **About**: Dynamic version (`v2.7.6`), `"Say No to Genocide"`, `"Free Palestine"` + vector Palestine flag, `"Made with Love from Pakistan"` + vector Pakistan flag, `"Ahmed"`, and clickable link to `https://github.com/Ahmad-Ali-AK/Rusty-Shot`.
   - **Settings & Help**: Shortcut slot overrides, default capture mode, cache retention, autostart toggle (`~/.config/autostart/rusty-shot.desktop`), Wayland instructions, and a non-blocking GitHub Releases update checker.
 
 ## Building from Source (Linux `.deb` & `.AppImage`)

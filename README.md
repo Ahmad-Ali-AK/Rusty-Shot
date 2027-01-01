@@ -13,7 +13,7 @@
 ## Features
 
 - **System-Embedded Global Shortcuts** (strictly 2 slots, overrides system screenshot tools):
-  - **Slot 1**: `Alt + Shift + S` (`Alt+Shift+S`) and `Ctrl + Shift + S` (`Ctrl+Shift+S`)
+  - **Slot 1**: `Alt + Shift + S` (`Alt+Shift+S`) 
   - **Slot 2**: `PrtScr` (`PrintScreen`)
   - Replaces `Ctrl + Alt + A` and automatically registers in Linux desktop environments (Cinnamon/Linux Mint, GNOME, MATE) via `gsettings`, clearing the conflicting default `PrintScreen` screenshot binding unless disabled in Settings.
   - Per-slot status (`Active`, `Conflict`, `Unavailable`, `Disabled`) with **Enable / Disable** and **Force Re-register**.

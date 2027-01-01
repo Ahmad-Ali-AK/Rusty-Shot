@@ -1,6 +1,6 @@
 [package]
 name = "rusty-shot"
-version = "2.7.6"
+version = "2.8.3"
 edition = "2021"
 authors = ["Ahmed <https://github.com/Ahmad-Ali-AK>"]
 description = "A lightweight, Windows 10-styled screenshot tool inspired by Snip & Sketch."

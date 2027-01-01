@@ -2,7 +2,7 @@
   <img src="rusty-shot.png" alt="Rusty Shot Logo" width="128" />
 </p>
 
-<h1 align="center">Rusty Shot <code>v2.7.6</code></h1>
+<h1 align="center">Rusty Shot <code>v2.8.3</code></h1>
 
 <p align="center">
   A lightweight, Windows 10–styled screenshot tool written in Rust, inspired by <strong>Windows Snip &amp; Sketch</strong>.
@@ -35,7 +35,7 @@
   - Toggle caching on/off, set retention from **5 minutes to 30 days** (`Minutes` / `Hours` / `Days` + presets), cap total disk size (default `100 MB`) and max items (default `50`), and clear with one click.
   - Built-in **History** window with lazy 240px thumbnails, **Copy**, **Save As**, **Open Folder**, and **Delete**.
 - **Dark Windows 10 UI & Dialogs**:
-  - **About**: Dynamic version (`v2.7.6`), `"Say No to Genocide"`, `"Free Palestine"` + vector Palestine flag, `"Made with Love from Pakistan"` + vector Pakistan flag, `"Ahmed"`, and clickable link to `https://github.com/Ahmad-Ali-AK/Rusty-Shot`.
+  - **About**: Dynamic version (`v2.8.3`), `"Say No to Genocide"`, `"Free Palestine"` + vector Palestine flag, `"Made with Love from Pakistan"` + vector Pakistan flag, `"Ahmed"`, and clickable link to `https://github.com/Ahmad-Ali-AK/Rusty-Shot`.
   - **Settings & Help**: Shortcut slot overrides, default capture mode, cache retention, autostart toggle (`~/.config/autostart/rusty-shot.desktop`), Wayland instructions, and a non-blocking GitHub Releases update checker.
 
 ## Building from Source (Linux `.deb` & `.AppImage`)
@@ -56,13 +56,13 @@ sudo apt-get install -y build-essential pkg-config \
 ```bash
 cargo install cargo-deb --locked
 cargo build --release --locked
-cargo deb --no-build --output target/debian/rusty-shot_2.7.6_amd64.deb
+cargo deb --no-build --output target/debian/rusty-shot_2.8.3_amd64.deb
 ```
 
 Install on Linux Mint / Ubuntu / Debian:
 
 ```bash
-sudo apt install ./target/debian/rusty-shot_2.7.6_amd64.deb
+sudo apt install ./target/debian/rusty-shot_2.8.3_amd64.deb
 ```
 
 ### Build Portable `.AppImage`
@@ -72,14 +72,14 @@ chmod +x scripts/build-appimage.sh
 ./scripts/build-appimage.sh
 ```
 
-Produces `dist/Rusty-Shot-2.7.6-x86_64.AppImage`.
+Produces `dist/Rusty-Shot-2.8.3-x86_64.AppImage`.
 
 ## Automated Releases
 
-Push a tag matching `v*` (e.g., `git tag v2.7.6 && git push origin v2.7.6`) or trigger `.github/workflows/release.yml` manually to build and publish:
+Push a tag matching `v*` (e.g., `git tag v2.8.3 && git push origin v2.8.3`) or trigger `.github/workflows/release.yml` manually to build and publish:
 
-- `rusty-shot_2.7.6_amd64.deb`
-- `Rusty-Shot-2.7.6-x86_64.AppImage`
+- `rusty-shot_2.8.3_amd64.deb`
+- `Rusty-Shot-2.8.3-x86_64.AppImage`
 - `SHA256SUMS.txt`
 
 ---

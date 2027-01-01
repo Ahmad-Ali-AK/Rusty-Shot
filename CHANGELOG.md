@@ -2,6 +2,11 @@
 
 All notable changes to **Rusty Shot** are documented in this file.
 
+## [2.8.3] - 2027-01-01
+
+### Changed
+- Bumped package version to `2.8.3` across `Cargo.toml`, `Cargo.lock`, `README.md`, and `.github/workflows/release.yml`.
+
 ## [2.7.6] - 2027-01-01
 
 ### Fixed

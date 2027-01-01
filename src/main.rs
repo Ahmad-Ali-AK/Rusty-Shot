@@ -26,9 +26,9 @@ const GITHUB_REPO_URL: &str = "https://github.com/Ahmad-Ali-AK/Rusty-Shot";
 const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/Ahmad-Ali-AK/Rusty-Shot/releases/latest";
 
-// Strictly two global shortcut slots:
-const DEFAULT_SLOT_1: &str = "PrtScr";
-const DEFAULT_SLOT_2: &str = "Ctrl+Shift+S";
+// Strictly two cross-distro global shortcut slots (avoiding Ctrl+Shift+S and OS PrtScr grabs):
+const DEFAULT_SLOT_1: &str = "Alt+Shift+S";
+const DEFAULT_SLOT_2: &str = "Ctrl+Alt+A";
 
 // Cache bounds and defaults
 const MIN_RETENTION_SECS: u64 = 5 * 60; // 5 minutes
@@ -136,7 +136,7 @@ fn print_cli_help() {
          \t-V, --version                      Print version information and exit\n\
          \t-h, --help                         Print this help message and exit\n\n\
          WAYLAND SHORTCUT TIP:\n\
-         \tBind PrtScr or Ctrl+Shift+S in System Settings -> Keyboard -> Custom Shortcuts\n\
+         \tBind Alt+Shift+S or Ctrl+Alt+A in System Settings -> Keyboard -> Custom Shortcuts\n\
          \tto run: rusty-shot --capture"
     );
 }
@@ -187,19 +187,28 @@ mod ipc {
         base.join("rusty-shot.sock")
     }
 
-    /// Tries to send a command to an already-running Rusty Shot instance.
-    /// Returns `true` if the running instance accepted the message.
+    /// Tries to send a command to an already-running Rusty Shot instance and waits for an ACK.
+    /// Returns `true` only if a live instance confirmed receipt; stale sockets are removed.
     pub fn try_send(cmd: &IpcCommand) -> bool {
         let path = socket_path();
         let Ok(mut stream) = UnixStream::connect(&path) else {
+            let _ = std::fs::remove_file(&path);
             return false;
         };
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-        if stream.write_all(cmd.encode().as_bytes()).is_ok() {
-            let _ = stream.flush();
-            let _ = stream.shutdown(Shutdown::Write);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        if stream.write_all(cmd.encode().as_bytes()).is_err() {
+            let _ = std::fs::remove_file(&path);
+            return false;
+        }
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
+        let mut ack = String::new();
+        let mut reader = BufReader::new(stream);
+        if reader.read_line(&mut ack).is_ok() && ack.trim() == "OK" {
             true
         } else {
+            let _ = std::fs::remove_file(&path);
             false
         }
     }
@@ -214,15 +223,21 @@ mod ipc {
         };
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let Ok(stream) = stream else {
+                let Ok(mut stream) = stream else {
                     continue;
                 };
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                let mut reader = BufReader::new(stream);
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                 let mut line = String::new();
-                if reader.read_line(&mut line).is_ok() {
+                let read_ok = {
+                    let mut reader = BufReader::new(&mut stream);
+                    reader.read_line(&mut line).is_ok()
+                };
+                if read_ok {
                     if let Some(cmd) = IpcCommand::decode(&line) {
                         if tx.send(cmd).is_ok() {
+                            let _ = stream.write_all(b"OK\n");
+                            let _ = stream.flush();
                             wake_cb();
                         }
                     }
@@ -689,7 +704,7 @@ fn classify_hotkey_error(err: &str) -> SlotStatus {
     }
 }
 
-/// Strictly allows ONLY the two supported shortcuts: `PrtScr` and `Ctrl+Shift+S`.
+/// Strictly allows ONLY the two cross-distro shortcuts: `Alt+Shift+S` and `Ctrl+Alt+A`.
 /// All other shortcuts are rejected.
 fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
     let trimmed = spec.trim();
@@ -707,36 +722,38 @@ fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
         }
         match token.to_ascii_lowercase().as_str() {
             "ctrl" | "control" => mods |= Modifiers::CONTROL,
+            "alt" => mods |= Modifiers::ALT,
             "shift" => mods |= Modifiers::SHIFT,
-            "prtscr" | "printscreen" | "prtsc" | "prtscn" | "print" | "snapshot" => {
-                if main_key.is_some() {
-                    return Err("Only PrtScr and Ctrl + Shift + S are supported.".to_owned());
-                }
-                main_key = Some("PrtScr");
-            }
             "s" => {
                 if main_key.is_some() {
-                    return Err("Only PrtScr and Ctrl + Shift + S are supported.".to_owned());
+                    return Err("Only Alt + Shift + S and Ctrl + Alt + A are supported.".to_owned());
                 }
                 main_key = Some("S");
             }
+            "a" => {
+                if main_key.is_some() {
+                    return Err("Only Alt + Shift + S and Ctrl + Alt + A are supported.".to_owned());
+                }
+                main_key = Some("A");
+            }
             other => {
                 return Err(format!(
-                    "Unsupported key '{other}'. Only PrtScr and Ctrl + Shift + S are supported."
+                    "Unsupported key '{other}'. Only Alt + Shift + S and Ctrl + Alt + A are supported."
                 ));
             }
         }
     }
 
     match (mods, main_key) {
-        (m, Some("PrtScr")) if m.is_empty() => {
-            Ok((HotKey::new(None, Code::PrintScreen), DEFAULT_SLOT_1.to_owned()))
-        }
-        (m, Some("S")) if m == (Modifiers::CONTROL | Modifiers::SHIFT) => Ok((
-            HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyS),
+        (m, Some("S")) if m == (Modifiers::ALT | Modifiers::SHIFT) => Ok((
+            HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyS),
+            DEFAULT_SLOT_1.to_owned(),
+        )),
+        (m, Some("A")) if m == (Modifiers::CONTROL | Modifiers::ALT) => Ok((
+            HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyA),
             DEFAULT_SLOT_2.to_owned(),
         )),
-        _ => Err("Only PrtScr and Ctrl + Shift + S are supported.".to_owned()),
+        _ => Err("Only Alt + Shift + S and Ctrl + Alt + A are supported.".to_owned()),
     }
 }
 
@@ -744,8 +761,8 @@ fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
 fn display_shortcut(spec: &str) -> String {
     match spec.trim() {
         "" => "Disabled".to_owned(),
-        DEFAULT_SLOT_1 => "PrtScr".to_owned(),
-        DEFAULT_SLOT_2 => "Ctrl + Shift + S".to_owned(),
+        DEFAULT_SLOT_1 => "Alt + Shift + S".to_owned(),
+        DEFAULT_SLOT_2 => "Ctrl + Alt + A".to_owned(),
         _ => "Disabled".to_owned(),
     }
 }
@@ -1507,6 +1524,59 @@ fn capture_primary_screen() -> Result<CapturedImage, String> {
     Ok(CapturedImage::from_rgba_image(img))
 }
 
+#[cfg(target_os = "linux")]
+fn copy_png_via_linux_cli(img: &CapturedImage) -> bool {
+    use std::io::Cursor;
+    use std::process::{Command, Stdio};
+
+    let mut png_bytes = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(Cursor::new(&mut png_bytes));
+    if image::ImageEncoder::write_image(
+        encoder,
+        &img.rgba,
+        img.width,
+        img.height,
+        ColorType::Rgba8.into(),
+    )
+    .is_err()
+    {
+        return false;
+    }
+
+    let candidates: &[(&str, &[&str])] = if is_wayland_session() {
+        &[
+            ("wl-copy", &["--type", "image/png"]),
+            ("xclip", &["-selection", "clipboard", "-t", "image/png"]),
+        ]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard", "-t", "image/png"]),
+            ("wl-copy", &["--type", "image/png"]),
+        ]
+    };
+
+    for (bin, args) in candidates {
+        let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(&png_bytes).is_ok() {
+                drop(stdin);
+                if child.wait().map(|s| s.success()).unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Captures the currently focused window, falling back to Full Screen with a status note
 /// if window metadata is unavailable on the current compositor.
 fn capture_active_window_or_fallback() -> Result<(CapturedImage, Option<String>), String> {
@@ -1731,6 +1801,30 @@ impl RustyShotApp {
             }),
         );
 
+        // Blocking forwarder threads wake the UI immediately on tray/hotkey events
+        // even when the main window is hidden (0% CPU while idle).
+        let hk_wake_ctx = cc.egui_ctx.clone();
+        let tray_wake_ctx = cc.egui_ctx.clone();
+        let menu_wake_ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let rx = GlobalHotKeyEvent::receiver();
+            while rx.recv().is_ok() {
+                hk_wake_ctx.request_repaint();
+            }
+        });
+        std::thread::spawn(move || {
+            let rx = TrayIconEvent::receiver();
+            while rx.recv().is_ok() {
+                tray_wake_ctx.request_repaint();
+            }
+        });
+        std::thread::spawn(move || {
+            let rx = MenuEvent::receiver();
+            while rx.recv().is_ok() {
+                menu_wake_ctx.request_repaint();
+            }
+        });
+
         // Lazy startup cache pruning
         let cache_index = prune_cache_on_disk(&config.cache);
 
@@ -1784,7 +1878,7 @@ impl RustyShotApp {
         if migrated {
             app.set_status(
                 StatusLevel::Info,
-                format!("Config migrated to v{APP_VERSION} — using PrtScr & Ctrl + Shift + S."),
+                format!("Config migrated to v{APP_VERSION} — using Alt + Shift + S & Ctrl + Alt + A."),
             );
         } else {
             app.refresh_idle_status();
@@ -1951,31 +2045,46 @@ impl RustyShotApp {
     }
 
     fn copy_to_clipboard(&mut self, img: &CapturedImage) -> Result<(), String> {
+        // Primary path: arboard (keeps self.clipboard alive on X11 so selection ownership persists).
         if self.clipboard.is_none() {
-            self.clipboard =
-                Some(Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?);
-        }
-        let clipboard = self.clipboard.as_mut().unwrap();
-        let data = ImageData {
-            width: img.width as usize,
-            height: img.height as usize,
-            bytes: std::borrow::Cow::Borrowed(&img.rgba),
-        };
-        if let Err(first_err) = clipboard.set_image(data) {
             self.clipboard = Clipboard::new().ok();
-            if let Some(cb) = self.clipboard.as_mut() {
-                let retry_data = ImageData {
-                    width: img.width as usize,
-                    height: img.height as usize,
-                    bytes: std::borrow::Cow::Borrowed(&img.rgba),
-                };
-                return cb
-                    .set_image(retry_data)
-                    .map_err(|e| format!("Clipboard copy failed: {e}"));
-            }
-            return Err(format!("Clipboard copy failed: {first_err}"));
         }
-        Ok(())
+        let arboard_err = if let Some(clipboard) = self.clipboard.as_mut() {
+            let data = ImageData {
+                width: img.width as usize,
+                height: img.height as usize,
+                bytes: std::borrow::Cow::Borrowed(&img.rgba),
+            };
+            match clipboard.set_image(data) {
+                Ok(()) => return Ok(()),
+                Err(first_err) => {
+                    self.clipboard = Clipboard::new().ok();
+                    if let Some(cb) = self.clipboard.as_mut() {
+                        let retry_data = ImageData {
+                            width: img.width as usize,
+                            height: img.height as usize,
+                            bytes: std::borrow::Cow::Borrowed(&img.rgba),
+                        };
+                        if cb.set_image(retry_data).is_ok() {
+                            return Ok(());
+                        }
+                    }
+                    first_err.to_string()
+                }
+            }
+        } else {
+            "Clipboard unavailable".to_owned()
+        };
+
+        // Linux CLI fallback (wl-copy on Wayland, xclip on X11) so auto-copy always works.
+        #[cfg(target_os = "linux")]
+        {
+            if copy_png_via_linux_cli(img) {
+                return Ok(());
+            }
+        }
+
+        Err(format!("Clipboard copy failed: {arboard_err}"))
     }
 
     fn set_autostart(&mut self, enabled: bool) {
@@ -3285,8 +3394,8 @@ impl RustyShotApp {
                     ui.label(RichText::new("Help").size(14.0).strong().color(TEXT_PRIMARY));
                     ui.label(
                         RichText::new(
-                            "• Supported shortcuts: ONLY PrtScr and Ctrl + Shift + S. You can enable/disable either slot or click Force Re-register above.\n\
-                             • Wayland / unsupported compositors: Bind PrtScr or Ctrl + Shift + S in System Settings → Keyboard → Custom Shortcuts to run:\n\
+                            "• Supported shortcuts: ONLY Alt + Shift + S and Ctrl + Alt + A. You can enable/disable either slot or click Force Re-register above.\n\
+                             • Wayland / unsupported compositors: Bind Alt + Shift + S or Ctrl + Alt + A in System Settings → Keyboard → Custom Shortcuts to run:\n\
                              \t  rusty-shot --capture\n\
                              \t(or rusty-shot --capture-mode region|fullscreen|window). It signals the running tray instance instantly with zero duplicate processes.\n\
                              • Cache Retention: Screenshots are stored in your OS cache folder (separate from config) and pruned automatically when older than your retention window or over the MB/item cap.",
@@ -3419,17 +3528,19 @@ impl eframe::App for RustyShotApp {
             self.hide_to_tray(ctx);
         }
 
-        // Event-driven idle behavior:
-        // When hidden in tray, perform NO continuous egui repaints.
-        // IPC socket wakes the UI via request_repaint() immediately when triggered.
+        // Keep GTK tray events, IPC wakes, and global hotkeys responsive while hidden in tray.
+        // Uses a gentle 100ms timer only while hidden on Linux to pump GTK events safely.
         if self.overlay_active {
             // Overlay redraws on pointer/key events only.
+        } else if self.hidden_to_tray {
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint_after(Duration::from_millis(100));
         } else if let Some(toast) = &self.toast {
             let rem = toast.expires_at.saturating_duration_since(Instant::now());
             if !rem.is_zero() {
                 ctx.request_repaint_after(rem);
             }
-        } else if !self.cache_index.entries.is_empty() && !self.hidden_to_tray {
+        } else if !self.cache_index.entries.is_empty() {
             let next_prune = CACHE_PRUNE_INTERVAL.saturating_sub(self.last_cache_prune.elapsed());
             ctx.request_repaint_after(next_prune.max(Duration::from_secs(60)));
         }
@@ -3505,11 +3616,13 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let res = eframe::run_native(
         APP_NAME,
         options,
         Box::new(move |cc| Ok(Box::new(RustyShotApp::new(cc, startup_capture)))),
-    )
+    );
+    ipc::cleanup();
+    res
 }
 
 // ---------------------------------------------------------------------------
@@ -3560,8 +3673,8 @@ mod tests {
         });
         let (cfg, migrated) = migrate_config_value(&legacy);
         assert!(migrated);
-        assert_eq!(cfg.slot_1, "PrtScr");
-        assert_eq!(cfg.slot_2, "Ctrl+Shift+S");
+        assert_eq!(cfg.slot_1, "Alt+Shift+S");
+        assert_eq!(cfg.slot_2, "Ctrl+Alt+A");
         assert_eq!(cfg.default_capture_mode, CaptureMode::FullScreen);
         assert!(cfg.cache.enabled);
     }
@@ -3585,8 +3698,8 @@ mod tests {
         });
         let (cfg, migrated) = migrate_config_value(&legacy);
         assert!(migrated);
-        // Any shortcut other than PrtScr / Ctrl+Shift+S is stripped back to default.
-        assert_eq!(cfg.slot_1, "PrtScr");
+        // Any shortcut other than Alt+Shift+S / Ctrl+Alt+A is stripped back to default.
+        assert_eq!(cfg.slot_1, "Alt+Shift+S");
         assert_eq!(cfg.slot_2, "");
         assert_eq!(cfg.default_capture_mode, CaptureMode::ActiveWindow);
         assert!(!cfg.cache.enabled);
@@ -3693,20 +3806,21 @@ mod tests {
 
     #[test]
     fn hotkey_parsing_and_display_formatting() {
-        let (_, canon1) = parse_hotkey("PrintScreen").unwrap();
-        assert_eq!(canon1, "PrtScr");
-        assert_eq!(display_shortcut(&canon1), "PrtScr");
+        let (_, canon1) = parse_hotkey("alt+shift+s").unwrap();
+        assert_eq!(canon1, "Alt+Shift+S");
+        assert_eq!(display_shortcut(&canon1), "Alt + Shift + S");
 
-        let (_, canon2) = parse_hotkey("ctrl+shift+s").unwrap();
-        assert_eq!(canon2, "Ctrl+Shift+S");
-        assert_eq!(display_shortcut(&canon2), "Ctrl + Shift + S");
+        let (_, canon2) = parse_hotkey("ctrl+alt+a").unwrap();
+        assert_eq!(canon2, "Ctrl+Alt+A");
+        assert_eq!(display_shortcut(&canon2), "Ctrl + Alt + A");
 
-        // All other shortcuts (including Win+Shift+S) are strictly rejected.
+        // All other shortcuts (including legacy PrtScr, Ctrl+Shift+S, Win+Shift+S) are rejected.
+        assert!(parse_hotkey("PrintScreen").is_err());
+        assert!(parse_hotkey("Ctrl+Shift+S").is_err());
         assert!(parse_hotkey("Super+Shift+S").is_err());
         assert!(parse_hotkey("win+shift+s").is_err());
         assert!(parse_hotkey("F9").is_err());
         assert!(parse_hotkey("Alt+S").is_err());
-        assert!(parse_hotkey("Ctrl+PrtScr").is_err());
         assert!(parse_hotkey("").is_err());
         assert!(parse_hotkey("Shift+").is_err());
     }

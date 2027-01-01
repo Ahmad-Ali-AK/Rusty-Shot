@@ -2,6 +2,18 @@
 
 All notable changes to **Rusty Shot** are documented in this file.
 
+## [2.7.6] - 2027-01-01
+
+### Fixed
+- **App only opened once / dead after close**: Added `"OK\n"` ACK verification to the single-instance Unix socket IPC handshake (stale or unresponsive sockets are automatically removed so clicking the app icon in Applications always opens Rusty Shot) and moved `ipc::cleanup()` to after `eframe::run_native` returns.
+- **No screenshots after closing to tray**: Spawned zero-CPU blocking forwarder threads for `GlobalHotKeyEvent`, `TrayIconEvent`, and `MenuEvent` to immediately wake the UI, and kept a lightweight `100ms` hidden-state timer so Linux GTK tray events remain responsive while hidden in the tray.
+- **Cross-distro shortcuts**: Replaced `Ctrl + Shift + S` (which conflicted with Save As / Linux Mint) and OS-grabbed `PrtScr` with **`Alt + Shift + S`** and **`Ctrl + Alt + A`**, which work reliably across GNOME, Cinnamon, KDE, XFCE, and MATE. Existing configs migrate automatically.
+- **Automatic clipboard copy**: Captures continue to copy immediately to the clipboard with zero manual click required, and Linux now has an automatic `wl-copy` / `xclip` PNG fallback if `arboard` fails on a compositor.
+
+### Changed
+- Bumped package version to `2.7.6` across `Cargo.toml`, `Cargo.lock`, `README.md`, and `.github/workflows/release.yml`.
+- Updated `README.md` with the centered project logo (`rusty-shot.png`).
+
 ## [2.4.1] - 2026-12-30
 
 ### Changed

@@ -1,33 +1,42 @@
-# Rusty Shot `v2.4.1`
+<p align="center">
+  <img src="rusty-shot.png" alt="Rusty Shot Logo" width="128" />
+</p>
 
-A lightweight, Windows 10–styled screenshot tool written in Rust, inspired by **Windows Snip & Sketch**.
+<h1 align="center">Rusty Shot <code>v2.7.6</code></h1>
+
+<p align="center">
+  A lightweight, Windows 10–styled screenshot tool written in Rust, inspired by <strong>Windows Snip &amp; Sketch</strong>.
+</p>
+
+---
 
 ## Features
 
-- **Only Two Supported Global Shortcuts**:
-  - **Slot 1**: `PrtScr` (`PrintScreen`)
-  - **Slot 2**: `Ctrl + Shift + S` (`Control+Shift+S`)
-  - All other shortcuts (including `Win + Shift + S`) have been removed and are migrated/stripped automatically.
-  - Exact per-slot status (`Active`, `Conflict`, `Unavailable`, `Disabled`) with real OS error messages, **Enable / Disable** toggle, and **Force Re-register**.
+- **Cross-Distro Global Shortcuts** (strictly 2 slots, designed to avoid Linux DE & app conflicts):
+  - **Slot 1**: `Alt + Shift + S` (`Alt+Shift+S`)
+  - **Slot 2**: `Ctrl + Alt + A` (`Ctrl+Alt+A`)
+  - Replaces `Ctrl + Shift + S` (Save As conflict) and OS-grabbed `PrtScr`. Older configs are migrated automatically.
+  - Per-slot status (`Active`, `Conflict`, `Unavailable`, `Disabled`) with real OS error messages, **Enable / Disable**, and **Force Re-register**.
+- **Reliable Background Tray & Re-Open**:
+  - Closing or minimizing hides Rusty Shot to the system tray while keeping GTK tray events, global hotkeys, and IPC triggers alive.
+  - Clicking the app icon in Applications always reopens the running tray instance using an ACK-verified single-instance Unix socket handshake (stale sockets are automatically cleaned up).
 - **Single-Instance CLI Trigger (Wayland Friendly)**:
   - `rusty-shot --capture` — triggers the running tray instance using your default capture mode.
   - `rusty-shot --capture-mode region|fullscreen|window` — triggers a specific mode.
   - `rusty-shot --version` / `rusty-shot --help`
-  - Clicking the app icon in Applications while Rusty Shot is running in the tray immediately brings the window back up.
-  - Bind `PrtScr` or `Ctrl + Shift + S` in **System Settings → Keyboard → Custom Shortcuts** to `rusty-shot --capture` when your compositor blocks X11 grabs.
-- **Instant Auto-Copy & Configurable Capture Modes**:
-  - Every capture copies immediately to the OS clipboard with a lightweight `"Copied to clipboard"` toast confirmation.
-  - Choose **Default Capture Mode (Shortcut Trigger)** in **Settings & Help**: **Region Snip**, **Full Screen**, or **Active Window** (falls back gracefully to Full Screen if window metadata is unavailable).
+  - Bind `Alt + Shift + S` or `Ctrl + Alt + A` in **System Settings → Keyboard → Custom Shortcuts** to `rusty-shot --capture` when your compositor blocks X11 grabs.
+- **Instant Automatic Clipboard Copy**:
+  - Every capture is copied to the OS clipboard automatically with no manual click needed, showing a lightweight `"Copied to clipboard"` toast confirmation.
+  - Uses `arboard` with persistent selection ownership on X11 plus automatic Linux CLI fallback (`wl-copy` on Wayland / `xclip` on X11).
+- **Configurable Capture Modes**:
+  - **Region Snip**, **Full Screen**, or **Active Window** (falls back gracefully to Full Screen if window metadata is unavailable).
 - **Rolling Screenshot Cache / History**:
   - Stored separately from config in `~/.cache/rusty-shot/history/` (`index.json` + PNG files, powered by `std::time::SystemTime`).
-  - Toggle caching on/off, set retention from **5 minutes to 30 days** (`Minutes` / `Hours` / `Days` + presets: `15 min`, `1 hr`, `6 hr`, `1 day`, `3 days`, `7 days`, `30 days`), cap total disk size (default `100 MB`) and max items (default `50`), and clear with one click.
+  - Toggle caching on/off, set retention from **5 minutes to 30 days** (`Minutes` / `Hours` / `Days` + presets), cap total disk size (default `100 MB`) and max items (default `50`), and clear with one click.
   - Built-in **History** window with lazy 240px thumbnails, **Copy**, **Save As**, **Open Folder**, and **Delete**.
-- **System Tray & Minimize-to-Tray**:
-  - Tray menu: **New Capture**, **Show Rusty Shot**, **Capture History**, **Start on Login** toggle (`~/.config/autostart/rusty-shot.desktop`), and **Exit**.
-  - Event-driven idle behavior: zero continuous repaints while hidden in the tray, and full-resolution buffers are released on hide.
 - **Dark Windows 10 UI & Dialogs**:
-  - **About**: Dynamic version (`v2.4.1`), `"Free Palestine"`, `"Made with Love"` + Pakistan flag (emoji or vector fallback), `"Ahmed"`, and clickable link to `https://github.com/Ahmad-Ali-AK/Rusty-Shot`.
-  - **Settings & Help**: Shortcut slot overrides, default capture mode, cache retention, autostart toggle, Wayland instructions, and a non-blocking GitHub Releases update checker.
+  - **About**: Dynamic version (`v2.7.6`), `"Free Palestine"`, `"Made with Love"` + Pakistan flag (emoji or vector fallback), `"Ahmed"`, and clickable link to `https://github.com/Ahmad-Ali-AK/Rusty-Shot`.
+  - **Settings & Help**: Shortcut slots, default capture mode, cache retention, autostart toggle (`~/.config/autostart/rusty-shot.desktop`), Wayland instructions, and a non-blocking GitHub Releases update checker.
 
 ## Building from Source (Linux `.deb` & `.AppImage`)
 
@@ -47,13 +56,13 @@ sudo apt-get install -y build-essential pkg-config \
 ```bash
 cargo install cargo-deb --locked
 cargo build --release --locked
-cargo deb --no-build --output target/debian/rusty-shot_2.4.1_amd64.deb
+cargo deb --no-build --output target/debian/rusty-shot_2.7.6_amd64.deb
 ```
 
 Install on Linux Mint / Ubuntu / Debian:
 
 ```bash
-sudo apt install ./target/debian/rusty-shot_2.4.1_amd64.deb
+sudo apt install ./target/debian/rusty-shot_2.7.6_amd64.deb
 ```
 
 ### Build Portable `.AppImage`
@@ -63,14 +72,14 @@ chmod +x scripts/build-appimage.sh
 ./scripts/build-appimage.sh
 ```
 
-Produces `dist/Rusty-Shot-2.4.1-x86_64.AppImage`.
+Produces `dist/Rusty-Shot-2.7.6-x86_64.AppImage`.
 
 ## Automated Releases
 
-Push a tag matching `v*` (e.g., `git tag v2.4.1 && git push origin v2.4.1`) or trigger `.github/workflows/release.yml` manually to build and publish:
+Push a tag matching `v*` (e.g., `git tag v2.7.6 && git push origin v2.7.6`) or trigger `.github/workflows/release.yml` manually to build and publish:
 
-- `rusty-shot_2.4.1_amd64.deb`
-- `Rusty-Shot-2.4.1-x86_64.AppImage`
+- `rusty-shot_2.7.6_amd64.deb`
+- `Rusty-Shot-2.7.6-x86_64.AppImage`
 - `SHA256SUMS.txt`
 
 ---

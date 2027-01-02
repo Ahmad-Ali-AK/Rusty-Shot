@@ -2,6 +2,18 @@
 
 All notable changes to **Rusty Shot** are documented in this file.
 
+## [2.9.3] - 2027-01-02
+
+### Added
+- **Capture Mode Picker popup shortcut (`Ctrl + Alt + P`)**: Added a 3rd shortcut slot, `--picker` CLI flag, `IpcCommand::Picker`, tray menu entry (`"Capture Mode Picker..."`), and `.desktop` action. Opening the picker lets you choose **Region Snip**, **Full Screen**, or **Active Window** (or `Esc` to cancel) while keeping Slots 1 & 2 (`Alt + Shift + S` and `PrtScr`) for instant direct capture using the mode selected in Settings.
+- **Snap packaging**: Added `snap/snapcraft.yaml` (`core24`, strict confinement plugs).
+- **Flatpak / Flathub manifests**: Added `packaging/flathub/io.github.ahmad_ali_ak.RustyShot.yml` and AppStream metainfo XML (`packaging/flathub/io.github.ahmad_ali_ak.RustyShot.metainfo.xml`).
+- **Windows Setup `.exe` installer**: Added Inno Setup script `packaging/windows/rusty-shot.iss` to build `Rusty-Shot-Setup-2.9.3-x86_64.exe` with Start Menu shortcut, optional Desktop shortcut, optional Start on Login entry, and uninstaller.
+- **Independent multi-platform CI jobs**: Updated `.github/workflows/release.yml` so Linux (`.deb` + `.AppImage`), Windows (`.exe` + Setup `.exe`), Snap (`.snap`), and Flatpak (`.flatpak`) build independently without blocking each other.
+
+### Changed
+- Bumped package version to `2.9.3` across `Cargo.toml`, `Cargo.lock`, `README.md`, packaging manifests, and `.github/workflows/release.yml`.
+
 ## [2.8.3] - 2027-01-01
 
 ### Changed

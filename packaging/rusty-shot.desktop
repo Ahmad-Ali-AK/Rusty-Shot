@@ -10,7 +10,11 @@ Categories=Utility;Graphics;Photography;
 Keywords=screenshot;snip;capture;screen;clipboard;history;
 StartupNotify=true
 StartupWMClass=rusty-shot
-Actions=CaptureRegion;CaptureFull;CaptureWindow;
+Actions=CapturePicker;CaptureRegion;CaptureFull;CaptureWindow;
+
+[Desktop Action CapturePicker]
+Name=Capture Mode Picker
+Exec=rusty-shot --picker
 
 [Desktop Action CaptureRegion]
 Name=Region Snip

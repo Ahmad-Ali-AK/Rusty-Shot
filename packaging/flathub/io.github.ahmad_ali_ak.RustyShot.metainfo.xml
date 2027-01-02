@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.ahmad_ali_ak.RustyShot</id>
+  <name>Rusty Shot</name>
+  <summary>Lightweight Windows 10-styled screenshot tool inspired by Snip &amp; Sketch</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+
+  <description>
+    <p>
+      Rusty Shot is a lightweight, Windows 10-styled screenshot tool written in Rust.
+      It supports instant auto-copy to clipboard, a rolling screenshot history cache,
+      system tray minimization, and two ways of capturing via global shortcuts:
+      direct capture using your default mode (Alt+Shift+S / PrtScr) or a Capture Mode
+      Picker popup (Ctrl+Alt+P) to choose Region Snip, Full Screen, or Active Window.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">io.github.ahmad_ali_ak.RustyShot.desktop</launchable>
+
+  <url type="homepage">https://github.com/Ahmad-Ali-AK/Rusty-Shot</url>
+  <url type="bugtracker">https://github.com/Ahmad-Ali-AK/Rusty-Shot/issues</url>
+
+  <developer id="io.github.ahmad_ali_ak">
+    <name>Ahmed</name>
+  </developer>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="2.9.3" date="2027-01-02">
+      <description>
+        <p>Added Capture Mode Picker popup shortcut (Ctrl+Alt+P), Snap, Flatpak/Flathub, and Windows Setup installer support.</p>
+      </description>
+    </release>
+  </releases>
+</component>

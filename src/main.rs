@@ -25,9 +25,12 @@ const GITHUB_REPO_URL: &str = "https://github.com/Ahmad-Ali-AK/Rusty-Shot";
 const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/Ahmad-Ali-AK/Rusty-Shot/releases/latest";
 
-// Strictly two global shortcut slots:
+// Strictly three global shortcut slots:
+// - Slots 1 & 2: Direct capture using the mode selected in Settings
+// - Slot 3: Opens the Capture Mode Picker popup (Region Snip / Full Screen / Active Window)
 const DEFAULT_SLOT_1: &str = "Alt+Shift+S";
 const DEFAULT_SLOT_2: &str = "PrtScr";
+const DEFAULT_SLOT_3: &str = "Ctrl+Alt+P";
 
 // Cache bounds and defaults
 const MIN_RETENTION_SECS: u64 = 5 * 60; // 5 minutes
@@ -78,6 +81,7 @@ enum CliAction {
     ShowVersion,
     ShowHelp,
     Capture(Option<CaptureMode>),
+    Picker,
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
@@ -90,6 +94,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         match arg {
             "--version" | "-V" => return Ok(CliAction::ShowVersion),
             "--help" | "-h" => return Ok(CliAction::ShowHelp),
+            "--picker" | "--capture-picker" => return Ok(CliAction::Picker),
             "--capture" => {
                 capture_requested = true;
             }
@@ -132,11 +137,12 @@ fn print_cli_help() {
          \t--capture                          Trigger a screenshot using the default mode\n\
          \t--capture-mode region|fullscreen|window\n\
          \t                                   Trigger a screenshot in the specified mode\n\
+         \t--picker                           Open the Capture Mode Picker popup\n\
          \t-V, --version                      Print version information and exit\n\
          \t-h, --help                         Print this help message and exit\n\n\
          WAYLAND SHORTCUT TIP:\n\
-         \tBind Alt+Shift+S or PrtScr in System Settings -> Keyboard -> Custom Shortcuts\n\
-         \tto run: rusty-shot --capture"
+         \tBind Alt+Shift+S or PrtScr to: rusty-shot --capture\n\
+         \tBind Ctrl+Alt+P to:            rusty-shot --picker"
     );
 }
 
@@ -144,6 +150,7 @@ fn print_cli_help() {
 enum IpcCommand {
     Show,
     Capture(Option<CaptureMode>),
+    Picker,
 }
 
 impl IpcCommand {
@@ -154,6 +161,7 @@ impl IpcCommand {
             IpcCommand::Capture(Some(CaptureMode::Region)) => "CAPTURE:region\n",
             IpcCommand::Capture(Some(CaptureMode::FullScreen)) => "CAPTURE:fullscreen\n",
             IpcCommand::Capture(Some(CaptureMode::ActiveWindow)) => "CAPTURE:window\n",
+            IpcCommand::Picker => "PICKER\n",
         }
     }
 
@@ -164,6 +172,7 @@ impl IpcCommand {
             "CAPTURE:region" => Some(IpcCommand::Capture(Some(CaptureMode::Region))),
             "CAPTURE:fullscreen" => Some(IpcCommand::Capture(Some(CaptureMode::FullScreen))),
             "CAPTURE:window" => Some(IpcCommand::Capture(Some(CaptureMode::ActiveWindow))),
+            "PICKER" => Some(IpcCommand::Picker),
             _ => None,
         }
     }
@@ -458,10 +467,12 @@ impl CacheConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AppConfig {
-    /// Slot 1 global shortcut spec (empty string means disabled).
+    /// Slot 1 global shortcut spec — direct capture (empty string means disabled).
     slot_1: String,
-    /// Slot 2 global shortcut spec (empty string means disabled).
+    /// Slot 2 global shortcut spec — direct capture (empty string means disabled).
     slot_2: String,
+    /// Slot 3 global shortcut spec — capture mode picker popup (empty string means disabled).
+    slot_3: String,
     default_capture_mode: CaptureMode,
     cache: CacheConfig,
 }
@@ -471,6 +482,7 @@ impl Default for AppConfig {
         Self {
             slot_1: DEFAULT_SLOT_1.to_owned(),
             slot_2: DEFAULT_SLOT_2.to_owned(),
+            slot_3: DEFAULT_SLOT_3.to_owned(),
             default_capture_mode: CaptureMode::Region,
             cache: CacheConfig::default(),
         }
@@ -516,7 +528,7 @@ fn migrate_config_value(value: &Value) -> (AppConfig, bool) {
 
     if let Some(shortcuts) = obj.get("shortcuts").and_then(|v| v.as_object()) {
         for key in shortcuts.keys() {
-            if !matches!(key.as_str(), "slot_1" | "slot_2") {
+            if !matches!(key.as_str(), "slot_1" | "slot_2" | "slot_3") {
                 migrated = true;
             }
         }
@@ -546,6 +558,23 @@ fn migrate_config_value(value: &Value) -> (AppConfig, bool) {
                     cfg.slot_2.clear();
                 } else if parse_hotkey(trimmed).is_ok() {
                     cfg.slot_2 = parse_hotkey(trimmed).map(|(_, c)| c).unwrap_or_default();
+                } else {
+                    migrated = true;
+                }
+            }
+        } else {
+            migrated = true;
+        }
+
+        if let Some(s3) = shortcuts.get("slot_3") {
+            if s3.is_null() {
+                cfg.slot_3.clear();
+            } else if let Some(s) = s3.as_str() {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    cfg.slot_3.clear();
+                } else if parse_hotkey(trimmed).is_ok() {
+                    cfg.slot_3 = parse_hotkey(trimmed).map(|(_, c)| c).unwrap_or_default();
                 } else {
                     migrated = true;
                 }
@@ -624,6 +653,7 @@ impl AppConfig {
             "shortcuts": {
                 "slot_1": self.slot_1,
                 "slot_2": self.slot_2,
+                "slot_3": self.slot_3,
             },
             "default_capture_mode": self.default_capture_mode.as_str(),
             "cache": {
@@ -703,8 +733,10 @@ fn classify_hotkey_error(err: &str) -> SlotStatus {
     }
 }
 
-/// Strictly allows ONLY the two supported shortcuts: `Alt+Shift+S` and `PrtScr`.
-/// All other shortcuts are rejected.
+/// Strictly allows ONLY the three supported shortcuts:
+/// - `Alt+Shift+S` (direct capture)
+/// - `PrtScr` (direct capture)
+/// - `Ctrl+Alt+P` (capture mode picker popup)
 fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
@@ -720,23 +752,39 @@ fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
             continue;
         }
         match token.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => mods |= Modifiers::CONTROL,
             "alt" => mods |= Modifiers::ALT,
             "shift" => mods |= Modifiers::SHIFT,
             "s" => {
                 if main_key.is_some() {
-                    return Err("Only Alt + Shift + S and PrtScr are supported.".to_owned());
+                    return Err(
+                        "Only Alt + Shift + S, PrtScr, and Ctrl + Alt + P are supported."
+                            .to_owned(),
+                    );
                 }
                 main_key = Some("S");
             }
+            "p" => {
+                if main_key.is_some() {
+                    return Err(
+                        "Only Alt + Shift + S, PrtScr, and Ctrl + Alt + P are supported."
+                            .to_owned(),
+                    );
+                }
+                main_key = Some("P");
+            }
             "prtscr" | "printscreen" | "prtsc" | "prtscn" | "print" | "snapshot" => {
                 if main_key.is_some() {
-                    return Err("Only Alt + Shift + S and PrtScr are supported.".to_owned());
+                    return Err(
+                        "Only Alt + Shift + S, PrtScr, and Ctrl + Alt + P are supported."
+                            .to_owned(),
+                    );
                 }
                 main_key = Some("PrtScr");
             }
             other => {
                 return Err(format!(
-                    "Unsupported key '{other}'. Only Alt + Shift + S and PrtScr are supported."
+                    "Unsupported key '{other}'. Only Alt + Shift + S, PrtScr, and Ctrl + Alt + P are supported."
                 ));
             }
         }
@@ -747,10 +795,15 @@ fn parse_hotkey(spec: &str) -> Result<(HotKey, String), String> {
             HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyS),
             DEFAULT_SLOT_1.to_owned(),
         )),
-        (m, Some("PrtScr")) if m.is_empty() => {
-            Ok((HotKey::new(None, Code::PrintScreen), DEFAULT_SLOT_2.to_owned()))
-        }
-        _ => Err("Only Alt + Shift + S and PrtScr are supported.".to_owned()),
+        (m, Some("PrtScr")) if m.is_empty() => Ok((
+            HotKey::new(None, Code::PrintScreen),
+            DEFAULT_SLOT_2.to_owned(),
+        )),
+        (m, Some("P")) if m == (Modifiers::CONTROL | Modifiers::ALT) => Ok((
+            HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyP),
+            DEFAULT_SLOT_3.to_owned(),
+        )),
+        _ => Err("Only Alt + Shift + S, PrtScr, and Ctrl + Alt + P are supported.".to_owned()),
     }
 }
 
@@ -760,6 +813,7 @@ fn display_shortcut(spec: &str) -> String {
         "" => "Disabled".to_owned(),
         DEFAULT_SLOT_1 => "Alt + Shift + S".to_owned(),
         DEFAULT_SLOT_2 => "PrtScr".to_owned(),
+        DEFAULT_SLOT_3 => "Ctrl + Alt + P".to_owned(),
         _ => "Disabled".to_owned(),
     }
 }
@@ -1242,6 +1296,7 @@ mod system_shortcuts {
         match spec {
             "Alt+Shift+S" => Some("<Alt><Shift>s"),
             "PrtScr" => Some("Print"),
+            "Ctrl+Alt+P" => Some("<Primary><Alt>p"),
             _ => None,
         }
     }
@@ -1265,14 +1320,19 @@ mod system_shortcuts {
         }
     }
 
-    fn exe_command() -> String {
+    fn exe_command(slot_idx: usize) -> String {
         let exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "rusty-shot".to_owned());
-        if exe.contains(' ') {
-            format!("\"{exe}\" --capture")
+        let flag = if slot_idx == 2 {
+            "--picker"
         } else {
-            format!("{exe} --capture")
+            "--capture"
+        };
+        if exe.contains(' ') {
+            format!("\"{exe}\" {flag}")
+        } else {
+            format!("{exe} {flag}")
         }
     }
 
@@ -1354,7 +1414,7 @@ mod system_shortcuts {
                     ]);
                 }
             }
-            let cmd = exe_command();
+            let cmd = exe_command(slot_idx);
             let name = format!("Rusty Shot (Slot {})", slot_idx + 1);
             let bind_val = format!("['{binding}']");
             let ok_list = update_custom_list(list_schema, list_key, &list_entry, true);
@@ -1614,6 +1674,7 @@ fn draw_pakistan_flag(ui: &mut Ui, width: f32) {
 struct TrayBundle {
     tray: TrayIcon,
     id_new_capture: MenuId,
+    id_picker: MenuId,
     id_show: MenuId,
     id_history: MenuId,
     id_autostart: MenuId,
@@ -1633,8 +1694,9 @@ fn setup_tray(autostart_checked: bool, tooltip: &str) -> Result<TrayBundle, Stri
         tray_icon::Icon::from_rgba(rgba, w, h).map_err(|e| format!("Invalid tray icon: {e}"))?;
 
     let menu = Menu::new();
-    let new_capture = MenuItem::new("New Capture", true, None);
     let show_item = MenuItem::new("Show Rusty Shot", true, None);
+    let new_capture = MenuItem::new("New Capture", true, None);
+    let picker_item = MenuItem::new("Capture Mode Picker...", true, None);
     let history_item = MenuItem::new("Capture History", true, None);
     let autostart_item = CheckMenuItem::new("Start on Login", true, autostart_checked, None);
     let sep = PredefinedMenuItem::separator();
@@ -1643,6 +1705,8 @@ fn setup_tray(autostart_checked: bool, tooltip: &str) -> Result<TrayBundle, Stri
     menu.append(&show_item)
         .map_err(|e| format!("Tray menu error: {e}"))?;
     menu.append(&new_capture)
+        .map_err(|e| format!("Tray menu error: {e}"))?;
+    menu.append(&picker_item)
         .map_err(|e| format!("Tray menu error: {e}"))?;
     menu.append(&history_item)
         .map_err(|e| format!("Tray menu error: {e}"))?;
@@ -1654,6 +1718,7 @@ fn setup_tray(autostart_checked: bool, tooltip: &str) -> Result<TrayBundle, Stri
         .map_err(|e| format!("Tray menu error: {e}"))?;
 
     let id_new_capture = new_capture.id().clone();
+    let id_picker = picker_item.id().clone();
     let id_show = show_item.id().clone();
     let id_history = history_item.id().clone();
     let id_autostart = autostart_item.id().clone();
@@ -1670,6 +1735,7 @@ fn setup_tray(autostart_checked: bool, tooltip: &str) -> Result<TrayBundle, Stri
     Ok(TrayBundle {
         tray,
         id_new_capture,
+        id_picker,
         id_show,
         id_history,
         id_autostart,
@@ -1914,14 +1980,16 @@ struct RustyShotApp {
     tray: Option<TrayBundle>,
     ipc_rx: Receiver<IpcCommand>,
 
-    // Strictly 2 global shortcut slots
+    // Strictly 3 global shortcut slots (Slots 1 & 2: direct capture, Slot 3: mode picker popup)
     hotkey_manager: Option<GlobalHotKeyManager>,
-    slots: [ShortcutSlot; 2],
+    slots: [ShortcutSlot; 3],
 
     // Synced auto-start setting
     autostart_enabled: bool,
 
     // Dialogs & transient toast
+    show_picker: bool,
+    picker_from_shortcut: bool,
     show_settings: bool,
     show_history: bool,
     show_about: bool,
@@ -1937,7 +2005,11 @@ struct RustyShotApp {
 }
 
 impl RustyShotApp {
-    fn new(cc: &eframe::CreationContext<'_>, startup_capture: Option<CaptureMode>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        startup_capture: Option<CaptureMode>,
+        startup_picker: bool,
+    ) -> Self {
         apply_win10_dark_theme(&cc.egui_ctx);
 
         let (config, migrated) = AppConfig::load();
@@ -1945,11 +2017,13 @@ impl RustyShotApp {
 
         let slot_1 = ShortcutSlot::new(DEFAULT_SLOT_1, config.slot_1.clone());
         let slot_2 = ShortcutSlot::new(DEFAULT_SLOT_2, config.slot_2.clone());
+        let slot_3 = ShortcutSlot::new(DEFAULT_SLOT_3, config.slot_3.clone());
 
         let initial_tooltip = format!(
-            "{APP_NAME} v{APP_VERSION} ({} / {})",
+            "{APP_NAME} v{APP_VERSION} ({} / {} / {})",
             display_shortcut(&config.slot_1),
-            display_shortcut(&config.slot_2)
+            display_shortcut(&config.slot_2),
+            display_shortcut(&config.slot_3)
         );
 
         let tray = match setup_tray(autostart_enabled, &initial_tooltip) {
@@ -2026,8 +2100,10 @@ impl RustyShotApp {
             tray,
             ipc_rx,
             hotkey_manager,
-            slots: [slot_1, slot_2],
+            slots: [slot_1, slot_2, slot_3],
             autostart_enabled,
+            show_picker: false,
+            picker_from_shortcut: false,
             show_settings: false,
             show_history: false,
             show_about: false,
@@ -2040,18 +2116,23 @@ impl RustyShotApp {
 
         app.register_slot(0, false);
         app.register_slot(1, false);
+        app.register_slot(2, false);
         app.update_tray_tooltip();
 
         if migrated {
             app.set_status(
                 StatusLevel::Info,
-                format!("Config migrated to v{APP_VERSION} — using Alt + Shift + S & PrtScr."),
+                format!(
+                    "Config migrated to v{APP_VERSION} — Alt + Shift + S, PrtScr, & Ctrl + Alt + P."
+                ),
             );
         } else {
             app.refresh_idle_status();
         }
 
-        if let Some(mode) = startup_capture {
+        if startup_picker {
+            app.open_capture_picker(&cc.egui_ctx, true);
+        } else if let Some(mode) = startup_capture {
             app.trigger_capture(&cc.egui_ctx, mode, true);
         }
 
@@ -2072,41 +2153,64 @@ impl RustyShotApp {
         ctx.request_repaint_after(Duration::from_secs(3));
     }
 
+    fn open_capture_picker(&mut self, ctx: &Context, from_shortcut: bool) {
+        if self.overlay_active || self.pending_capture.is_some() {
+            return;
+        }
+        self.show_picker = true;
+        self.picker_from_shortcut = from_shortcut;
+        self.hidden_to_tray = false;
+
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(420.0, 210.0)));
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    fn close_capture_picker(&mut self, ctx: &Context) {
+        let was_shortcut = self.picker_from_shortcut;
+        self.show_picker = false;
+        self.picker_from_shortcut = false;
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(MAIN_WIN_SIZE));
+        if was_shortcut {
+            self.hide_to_tray(ctx);
+        }
+    }
+
     fn refresh_idle_status(&mut self) {
         let active_count = self
             .slots
             .iter()
             .filter(|s| matches!(s.status, SlotStatus::Active))
             .count();
-        if active_count == 2 {
+        if active_count == 3 {
             self.set_status(
                 StatusLevel::Info,
                 format!(
-                    "Ready — {} or {} to capture.",
+                    "Ready — {} / {} (capture) • {} (picker).",
                     self.slots[0].display_label(),
-                    self.slots[1].display_label()
+                    self.slots[1].display_label(),
+                    self.slots[2].display_label()
                 ),
             );
-        } else if active_count == 1 {
-            let active = self
-                .slots
-                .iter()
-                .find(|s| matches!(s.status, SlotStatus::Active))
-                .map(|s| s.display_label())
-                .unwrap_or_default();
+        } else if active_count > 0 {
             self.set_status(
                 StatusLevel::Info,
-                format!("Ready — {active} active (1 slot needs attention in Settings)."),
+                format!("Ready — {active_count}/3 shortcut slots active (see Settings)."),
             );
         } else if is_wayland_session() {
             self.set_status(
                 StatusLevel::Error,
-                "Wayland session blocks X11 grabs — bind 'rusty-shot --capture' in System Settings.",
+                "Wayland session blocks X11 grabs — bind 'rusty-shot --capture' / '--picker' in System Settings.",
             );
         } else {
             self.set_status(
                 StatusLevel::Error,
-                "Both shortcut slots need attention — open Settings to rebind.",
+                "Shortcut slots need attention — open Settings to re-register.",
             );
         }
     }
@@ -2114,9 +2218,10 @@ impl RustyShotApp {
     fn update_tray_tooltip(&self) {
         if let Some(tray) = &self.tray {
             let tooltip = format!(
-                "{APP_NAME} v{APP_VERSION} ({} / {})",
+                "{APP_NAME} v{APP_VERSION} ({} / {} | Picker: {})",
                 self.slots[0].display_label(),
-                self.slots[1].display_label()
+                self.slots[1].display_label(),
+                self.slots[2].display_label()
             );
             let _ = tray.tray.set_tooltip(Some(tooltip));
         }
@@ -2125,6 +2230,7 @@ impl RustyShotApp {
     fn persist_config(&mut self) {
         self.config.slot_1 = self.slots[0].spec.clone();
         self.config.slot_2 = self.slots[1].spec.clone();
+        self.config.slot_3 = self.slots[2].spec.clone();
         if let Err(e) = self.config.save() {
             self.set_status(StatusLevel::Error, format!("Could not save settings: {e}"));
         }
@@ -2541,17 +2647,23 @@ impl RustyShotApp {
 
         // Single-instance IPC triggers
         let mut ipc_show = false;
+        let mut ipc_picker = false;
         let mut ipc_capture: Option<Option<CaptureMode>> = None;
         while let Ok(cmd) = self.ipc_rx.try_recv() {
             match cmd {
                 IpcCommand::Show => ipc_show = true,
+                IpcCommand::Picker => ipc_picker = true,
                 IpcCommand::Capture(mode_opt) => ipc_capture = Some(mode_opt),
             }
         }
-        if let Some(mode_opt) = ipc_capture {
+        if ipc_picker {
+            self.open_capture_picker(ctx, true);
+        } else if let Some(mode_opt) = ipc_capture {
             let mode = mode_opt.unwrap_or(self.config.default_capture_mode);
             self.trigger_capture(ctx, mode, true);
         } else if ipc_show {
+            self.show_picker = false;
+            self.picker_from_shortcut = false;
             self.show_main_window(ctx);
         }
 
@@ -2575,6 +2687,7 @@ impl RustyShotApp {
 
         // Tray context menu
         let mut clicked_new_capture = false;
+        let mut clicked_picker = false;
         let mut clicked_show = false;
         let mut clicked_history = false;
         let mut toggled_autostart: Option<bool> = None;
@@ -2584,6 +2697,8 @@ impl RustyShotApp {
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == tray.id_new_capture {
                     clicked_new_capture = true;
+                } else if event.id == tray.id_picker {
+                    clicked_picker = true;
                 } else if event.id == tray.id_show {
                     clicked_show = true;
                 } else if event.id == tray.id_history {
@@ -2603,6 +2718,8 @@ impl RustyShotApp {
             return;
         }
         if clicked_show {
+            self.show_picker = false;
+            self.picker_from_shortcut = false;
             self.show_main_window(ctx);
         }
         if clicked_history {
@@ -2612,22 +2729,30 @@ impl RustyShotApp {
         if let Some(new_state) = toggled_autostart {
             self.set_autostart(new_state);
         }
-        if clicked_new_capture {
+        if clicked_picker {
+            self.open_capture_picker(ctx, true);
+        } else if clicked_new_capture {
             self.trigger_capture(ctx, self.config.default_capture_mode, false);
         }
 
-        // Global hotkey events (strictly 2 slots)
+        // Global hotkey events (Slots 1 & 2: direct capture, Slot 3: capture mode picker popup)
         let s1_id = self.slots[0].hotkey.map(|h| h.id());
         let s2_id = self.slots[1].hotkey.map(|h| h.id());
-        let mut hotkey_fired = false;
+        let s3_id = self.slots[2].hotkey.map(|h| h.id());
+        let mut direct_hotkey_fired = false;
+        let mut picker_hotkey_fired = false;
         while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-            if event.state == HotKeyState::Pressed
-                && (s1_id == Some(event.id) || s2_id == Some(event.id))
-            {
-                hotkey_fired = true;
+            if event.state == HotKeyState::Pressed {
+                if s3_id == Some(event.id) {
+                    picker_hotkey_fired = true;
+                } else if s1_id == Some(event.id) || s2_id == Some(event.id) {
+                    direct_hotkey_fired = true;
+                }
             }
         }
-        if hotkey_fired {
+        if picker_hotkey_fired {
+            self.open_capture_picker(ctx, true);
+        } else if direct_hotkey_fired {
             self.trigger_capture(ctx, self.config.default_capture_mode, true);
         }
 
@@ -2964,7 +3089,7 @@ impl RustyShotApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        for idx in (0..2).rev() {
+                        for idx in (0..3).rev() {
                             let label = format!(
                                 "S{}: {} [{}]",
                                 idx + 1,
@@ -3372,9 +3497,14 @@ impl RustyShotApp {
             .show(ui, |ui| {
                 let status = self.slots[idx].status.clone();
                 let fixed_label = display_shortcut(self.slots[idx].default_spec);
+                let role = if idx == 2 {
+                    "Popup Mode Picker"
+                } else {
+                    "Direct Capture"
+                };
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Slot {}  —  {fixed_label}", idx + 1))
+                        RichText::new(format!("Slot {}  —  {fixed_label}  ({role})", idx + 1))
                             .size(13.0)
                             .strong()
                             .color(TEXT_PRIMARY),
@@ -3449,15 +3579,16 @@ impl RustyShotApp {
                 ScrollArea::vertical().show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 7.0;
 
-                    // 1. Two Global Shortcut Slots
+                    // 1. Three Global Shortcut Slots
                     ui.label(
-                        RichText::new("Global Shortcuts (2 Slots)")
+                        RichText::new("Global Shortcuts (3 Slots)")
                             .size(14.0)
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
                     self.draw_shortcut_slot_ui(ui, ctx, 0);
                     self.draw_shortcut_slot_ui(ui, ctx, 1);
+                    self.draw_shortcut_slot_ui(ui, ctx, 2);
 
                     ui.separator();
 
@@ -3700,6 +3831,64 @@ impl RustyShotApp {
         }
         self.show_settings = open;
     }
+
+    fn draw_capture_picker(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.close_capture_picker(&ctx);
+            return;
+        }
+
+        let mut chosen: Option<CaptureMode> = None;
+        let mut cancel = false;
+
+        egui::CentralPanel::default()
+            .frame(EguiFrame::NONE.fill(BG_DARK).inner_margin(Margin::same(18)))
+            .show_inside(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Choose Screenshot Mode")
+                            .size(17.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Copies automatically to clipboard • Esc to cancel")
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if accent_button(ui, "Region Snip").clicked() {
+                            chosen = Some(CaptureMode::Region);
+                        }
+                        if accent_button(ui, "Full Screen").clicked() {
+                            chosen = Some(CaptureMode::FullScreen);
+                        }
+                        if accent_button(ui, "Active Window").clicked() {
+                            chosen = Some(CaptureMode::ActiveWindow);
+                        }
+                    });
+                    ui.add_space(16.0);
+                    if toolbar_button(ui, "Cancel (Esc)", true).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if let Some(mode) = chosen {
+            let from_shortcut = self.picker_from_shortcut;
+            self.show_picker = false;
+            self.picker_from_shortcut = false;
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(MAIN_WIN_SIZE));
+            self.trigger_capture(&ctx, mode, from_shortcut);
+        } else if cancel {
+            self.close_capture_picker(&ctx);
+        }
+    }
 }
 
 fn default_pictures_dir() -> Option<PathBuf> {
@@ -3766,6 +3955,10 @@ impl eframe::App for RustyShotApp {
             self.draw_overlay(ui);
             return;
         }
+        if self.show_picker {
+            self.draw_capture_picker(ui);
+            return;
+        }
 
         self.draw_toolbar(ui);
         self.draw_status_bar(ui);
@@ -3789,7 +3982,7 @@ fn main() -> eframe::Result<()> {
         }
     };
 
-    let startup_capture = match action {
+    let (startup_capture, startup_picker) = match action {
         CliAction::ShowVersion => {
             println!("{APP_NAME} v{APP_VERSION}");
             return Ok(());
@@ -3798,17 +3991,26 @@ fn main() -> eframe::Result<()> {
             print_cli_help();
             return Ok(());
         }
+        CliAction::Picker => {
+            if ipc::try_send(&IpcCommand::Picker) {
+                return Ok(());
+            }
+            (None, true)
+        }
         CliAction::Capture(mode) => {
             if ipc::try_send(&IpcCommand::Capture(mode)) {
                 return Ok(());
             }
-            Some(mode.unwrap_or_else(|| AppConfig::load().0.default_capture_mode))
+            (
+                Some(mode.unwrap_or_else(|| AppConfig::load().0.default_capture_mode)),
+                false,
+            )
         }
         CliAction::RunGui => {
             if ipc::try_send(&IpcCommand::Show) {
                 return Ok(());
             }
-            None
+            (None, false)
         }
     };
 
@@ -3834,7 +4036,7 @@ fn main() -> eframe::Result<()> {
     let res = eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |cc| Ok(Box::new(RustyShotApp::new(cc, startup_capture)))),
+        Box::new(move |cc| Ok(Box::new(RustyShotApp::new(cc, startup_capture, startup_picker)))),
     );
     ipc::cleanup();
     res
@@ -3875,6 +4077,10 @@ mod tests {
             parse_cli_args(&["--capture-mode".into(), "window".into()]).unwrap(),
             CliAction::Capture(Some(CaptureMode::ActiveWindow))
         );
+        assert_eq!(
+            parse_cli_args(&["--picker".into()]).unwrap(),
+            CliAction::Picker
+        );
         assert!(parse_cli_args(&["--capture-mode".into(), "invalid".into()]).is_err());
         assert!(parse_cli_args(&["--unknown".into()]).is_err());
     }
@@ -3890,6 +4096,7 @@ mod tests {
         assert!(migrated);
         assert_eq!(cfg.slot_1, "Alt+Shift+S");
         assert_eq!(cfg.slot_2, "PrtScr");
+        assert_eq!(cfg.slot_3, "Ctrl+Alt+P");
         assert_eq!(cfg.default_capture_mode, CaptureMode::FullScreen);
         assert!(cfg.cache.enabled);
     }
@@ -4028,6 +4235,10 @@ mod tests {
         let (_, canon2) = parse_hotkey("PrintScreen").unwrap();
         assert_eq!(canon2, "PrtScr");
         assert_eq!(display_shortcut(&canon2), "PrtScr");
+
+        let (_, canon3) = parse_hotkey("ctrl+alt+p").unwrap();
+        assert_eq!(canon3, "Ctrl+Alt+P");
+        assert_eq!(display_shortcut(&canon3), "Ctrl + Alt + P");
 
         // All other shortcuts (including Ctrl+Alt+A, Ctrl+Shift+S, Win+Shift+S) are rejected.
         assert!(parse_hotkey("Ctrl+Alt+A").is_err());

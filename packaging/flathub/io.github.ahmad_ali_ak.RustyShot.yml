@@ -1,0 +1,38 @@
+id: io.github.ahmad_ali_ak.RustyShot
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: rusty-shot
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=x11
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --talk-name=org.freedesktop.portal.Screenshot
+  - --filesystem=xdg-pictures:create
+  - --filesystem=xdg-config/autostart:create
+
+modules:
+  - name: rusty-shot
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/rusty-shot/cargo
+    build-commands:
+      - cargo build --release --offline --locked || cargo build --release
+      - install -Dm755 target/release/rusty-shot /app/bin/rusty-shot
+      - install -Dm644 packaging/rusty-shot.desktop /app/share/applications/io.github.ahmad_ali_ak.RustyShot.desktop
+      - install -Dm644 assets/icon.png /app/share/icons/hicolor/256x256/apps/io.github.ahmad_ali_ak.RustyShot.png
+      - install -Dm644 packaging/flathub/io.github.ahmad_ali_ak.RustyShot.metainfo.xml /app/share/metainfo/io.github.ahmad_ali_ak.RustyShot.metainfo.xml
+      - desktop-file-edit --set-icon=io.github.ahmad_ali_ak.RustyShot /app/share/applications/io.github.ahmad_ali_ak.RustyShot.desktop
+    sources:
+      - type: dir
+        path: ../..

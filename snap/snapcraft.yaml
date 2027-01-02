@@ -1,0 +1,79 @@
+name: rusty-shot
+version: '2.9.3'
+summary: Lightweight Windows 10-styled screenshot tool inspired by Snip & Sketch
+description: |
+  Rusty Shot is a lightweight, Windows 10-styled screenshot tool written in Rust.
+  Features:
+  - Direct capture shortcuts (Alt+Shift+S and PrtScr) using your configured default mode
+  - Capture Mode Picker popup shortcut (Ctrl+Alt+P) to choose Region Snip, Full Screen, or Active Window
+  - Instant auto-copy to clipboard with desktop notification confirmation
+  - Rolling screenshot cache/history with configurable TTL retention
+  - System tray integration with minimize-to-tray and single-instance CLI triggering
+
+base: core24
+grade: stable
+confinement: strict
+license: Apache-2.0
+website: https://github.com/Ahmad-Ali-AK/Rusty-Shot
+source-code: https://github.com/Ahmad-Ali-AK/Rusty-Shot
+issues: https://github.com/Ahmad-Ali-AK/Rusty-Shot/issues
+icon: assets/icon.png
+
+apps:
+  rusty-shot:
+    command: bin/rusty-shot
+    desktop: share/applications/rusty-shot.desktop
+    plugs:
+      - desktop
+      - desktop-legacy
+      - wayland
+      - x11
+      - opengl
+      - network
+      - home
+      - screen-inhibit-control
+      - gsettings
+
+parts:
+  rusty-shot:
+    plugin: rust
+    source: .
+    rust-features: []
+    build-packages:
+      - build-essential
+      - pkg-config
+      - libgtk-3-dev
+      - libayatana-appindicator3-dev
+      - libx11-dev
+      - libxcb1-dev
+      - libxcb-render0-dev
+      - libxcb-shape0-dev
+      - libxcb-xfixes0-dev
+      - libxrandr-dev
+      - libdbus-1-dev
+      - libxkbcommon-dev
+      - libssl-dev
+      - libwayland-dev
+      - libfontconfig1-dev
+      - libpipewire-0.3-dev
+      - libspa-0.2-dev
+      - libclang-dev
+    stage-packages:
+      - libgtk-3-0t64
+      - libayatana-appindicator3-1
+      - libx11-6
+      - libxcb1
+      - libxcb-render0
+      - libxcb-shape0
+      - libxcb-xfixes0
+      - libxrandr2
+      - libdbus-1-3
+      - libxkbcommon0
+      - libpipewire-0.3-0t64
+      - libnotify-bin
+      - xclip
+      - wl-clipboard
+    override-build: |
+      craftctl default
+      install -Dm644 packaging/rusty-shot.desktop "${CRAFT_PART_INSTALL}/share/applications/rusty-shot.desktop"
+      install -Dm644 assets/icon.png "${CRAFT_PART_INSTALL}/share/icons/hicolor/256x256/apps/rusty-shot.png"

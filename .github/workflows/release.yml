@@ -162,6 +162,13 @@ jobs:
             org.gnome.Sdk//49 \
             org.freedesktop.Sdk.Extension.rust-stable//25.08
 
+      - name: Sync Flatpak manifest SDK version
+        run: |
+          MANIFEST="packaging/flathub/io.github.ahmad_ali_ak.RustyShot.yml"
+          sed -i -E "s|^([[:space:]]*runtime-version:[[:space:]]*)['\"]?4[78]['\"]?|\1'49'|g" "$MANIFEST"
+          sed -i "s|rust-stable//24\.08|rust-stable//25.08|g" "$MANIFEST"
+          grep -nE "runtime|sdk-extensions|rust-stable" "$MANIFEST" || true
+
       - name: Build Flatpak bundle
         run: |
           mkdir -p dist

@@ -77,8 +77,8 @@ jobs:
         with:
           name: rusty-shot-linux
           path: |
-            dist/rusty-shot_2.9.3_amd64.deb
-            dist/Rusty-Shot-2.9.3-x86_64.AppImage
+            dist/rusty-shot_${{ env.APP_VERSION }}_amd64.deb
+            dist/Rusty-Shot-${{ env.APP_VERSION }}-x86_64.AppImage
 
   build-windows:
     name: Windows (Setup .exe & Standalone .exe)
@@ -113,8 +113,8 @@ jobs:
         with:
           name: rusty-shot-windows
           path: |
-            dist/Rusty-Shot-2.9.3-windows-x86_64.exe
-            dist/Rusty-Shot-Setup-2.9.3-x86_64.exe
+            dist/Rusty-Shot-${{ env.APP_VERSION }}-windows-x86_64.exe
+            dist/Rusty-Shot-Setup-${{ env.APP_VERSION }}-x86_64.exe
 
   build-snap:
     name: Linux Snap (.snap)
@@ -158,9 +158,9 @@ jobs:
           sudo apt-get install -y flatpak flatpak-builder
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user -y --noninteractive flathub \
-            org.gnome.Platform//47 \
-            org.gnome.Sdk//47 \
-            org.freedesktop.Sdk.Extension.rust-stable//24.08
+            org.gnome.Platform//49 \
+            org.gnome.Sdk//49 \
+            org.freedesktop.Sdk.Extension.rust-stable//25.08
 
       - name: Build Flatpak bundle
         run: |
@@ -175,7 +175,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: rusty-shot-flatpak
-          path: dist/Rusty-Shot-2.9.3-x86_64.flatpak
+          path: dist/Rusty-Shot-${{ env.APP_VERSION }}-x86_64.flatpak
 
   publish-release:
     name: Publish GitHub Release
@@ -185,7 +185,7 @@ jobs:
 
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true

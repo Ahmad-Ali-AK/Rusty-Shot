@@ -144,6 +144,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Vendor Cargo dependencies for offline Flatpak build
+        run: |
+          mkdir -p .cargo
+          cargo vendor vendor > .cargo/config.toml
+
       - name: Install flatpak and flatpak-builder
         run: |
           sudo apt-get update
